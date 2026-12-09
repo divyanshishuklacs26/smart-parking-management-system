@@ -1,0 +1,6 @@
+{
+  "name": "CampusPark — Smart Campus Parking",
+  "description": "Smart campus parking management system with slot reservations, attendant check-in/out operations, and AI-assisted slot recommendations.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
