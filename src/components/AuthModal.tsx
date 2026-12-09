@@ -162,6 +162,26 @@ export function AuthModal({
     }
   }
 
+  async function handleResetPassword() {
+    if (!email.trim()) {
+      setError('Enter your campus email address first to receive a password reset link.');
+      return;
+    }
+    setLoading(true);
+    setError(null);
+    try {
+      await apiFetch<{ sent: boolean }>('/api/auth/reset-password', {
+        method: 'POST',
+        body: JSON.stringify({ email: email.trim() }),
+      });
+      onNotify('success', `Password reset instructions sent to ${email.trim()}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to send password reset email.');
+    } finally {
+      setLoading(false);
+    }
+  }
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4"
@@ -284,9 +304,21 @@ export function AuthModal({
                 </div>
 
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Password
-                  </label>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-xs font-medium text-slate-700">
+                      Password
+                    </label>
+                    {mode === 'driver-login' && (
+                      <button
+                        type="button"
+                        onClick={handleResetPassword}
+                        disabled={loading}
+                        className="text-xs text-blue-700 hover:text-blue-800 font-medium"
+                      >
+                        Forgot password?
+                      </button>
+                    )}
+                  </div>
                   <input
                     type="password"
                     required

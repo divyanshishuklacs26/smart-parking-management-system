@@ -529,9 +529,10 @@ test('7. RBAC enforcement across Driver, Attendant, and Admin + Slot deactivatio
 });
 
 test('8. Analytics reflects real stored records & SSE broadcasts parking_updated', async () => {
+  const analyticsEndDate = new Date(Date.now() + 2 * 86_400_000).toISOString().slice(0, 10);
   const analyticsRes = await api<{
     analytics: { dataSource: { mode: string; userCreatedCount: number } };
-  }>('/api/analytics');
+  }>(`/api/analytics?endDate=${analyticsEndDate}`);
   assert.equal(analyticsRes.status, 200);
   assert.equal(analyticsRes.data.analytics.dataSource.mode, 'live');
   assert.ok(analyticsRes.data.analytics.dataSource.userCreatedCount >= 3);

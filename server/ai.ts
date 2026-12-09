@@ -13,6 +13,15 @@ import {
   getReservationsForUser,
   getWindowAvailability,
 } from './db.ts';
+import { isSupabaseConfigured } from './supabase.ts';
+import {
+  sbGetAnalyticsData,
+  sbGetEntranceProximityMap,
+  sbGetParkingOverview,
+  sbGetReservationsForUser,
+  sbGetWindowAvailability,
+  sbGetZones,
+} from './supabase-backend.ts';
 import type {
   AiRecommendationResponse,
   AssistantChatResponse,
@@ -386,9 +395,6 @@ const ASSISTANT_TOOLS = [
   },
 ];
 
-const SOURCE_NOTICE =
-  'Grounded in live SQLite reservation records (software-tracked, no physical sensors). Bookings are confirmed only after backend validation.';
-
 export async function runParkingAssistantChat(params: {
   messages: Array<{ role: 'user' | 'assistant'; text: string }>;
   authUser: {
@@ -407,8 +413,14 @@ export async function runParkingAssistantChat(params: {
   const { messages, authUser, preferences } = params;
   const ai = getGeminiClient();
 
-  const zones = getAllZones();
-  const proximityMap = getEntranceProximityMap();
+  const useSupabase = isSupabaseConfigured();
+  const dbEngineLabel = useSupabase ? 'Supabase PostgreSQL' : 'SQLite';
+  const sourceNotice = `Grounded in live ${dbEngineLabel} reservation records (software-tracked, no physical sensors). Bookings are confirmed only after backend validation.`;
+
+  const zones = useSupabase ? await sbGetZones() : getAllZones();
+  const proximityMap = useSupabase
+    ? await sbGetEntranceProximityMap()
+    : getEntranceProximityMap();
   const tzOffset =
     typeof preferences.tzOffsetMinutes === 'number' &&
     Number.isFinite(preferences.tzOffsetMinutes)
@@ -428,7 +440,7 @@ export async function runParkingAssistantChat(params: {
   ).padStart(2, '0')}`;
 
   const systemInstruction = `
-You are CampusPark AI Assistant, a helpful, factual campus parking advisor backed by real SQLite database functions.
+You are CampusPark AI Assistant, a helpful, factual campus parking advisor backed by real ${dbEngineLabel} database functions.
 Current user local time: ${localNowStr} (UTC${tzString}).
 Preferred zone filter selected by user: ${preferredZone ? `${preferredZone.id} (${preferredZone.label})` : 'Any zone (no restriction)'}.
 User vehicle type: ${effectiveVehicleType}.
@@ -476,7 +488,10 @@ CRITICAL RULES — NEVER VIOLATE:
     });
   };
 
-  const executeTool = (name: string, rawArgs: Record<string, unknown> | undefined): Record<string, unknown> => {
+  const executeTool = async (
+    name: string,
+    rawArgs: Record<string, unknown> | undefined
+  ): Promise<Record<string, unknown>> => {
     toolsUsed.add(name);
     const args = rawArgs ?? {};
 
@@ -499,7 +514,9 @@ CRITICAL RULES — NEVER VIOLATE:
       );
 
       // Query all zones so if preferred zone is full we can offer nearest cross-zone fallback
-      const allSlots = getWindowAvailability(win.startAt, win.endAt);
+      const allSlots = useSupabase
+        ? await sbGetWindowAvailability(win.startAt, win.endAt)
+        : getWindowAvailability(win.startAt, win.endAt);
       const openSlots = allSlots.filter((s) => s.availableForWindow);
 
       const ranked = openSlots
@@ -556,12 +573,12 @@ CRITICAL RULES — NEVER VIOLATE:
           distanceMeters: m.prox?.distanceMeters ?? 50,
           availableForWindow: true,
         })),
-        dataSource: 'SQLite reservations + slots tables (software-tracked, no physical sensors)',
+        dataSource: `${dbEngineLabel} reservations + slots tables (software-tracked, no physical sensors)`,
       };
     }
 
     if (name === 'get_zone_occupancy') {
-      const overview = getParkingOverview(false);
+      const overview = useSupabase ? await sbGetParkingOverview(false) : getParkingOverview(false);
       const rankedZones = overview.zones
         .map((z) => {
           const used = z.occupied + z.reserved;
@@ -604,7 +621,9 @@ CRITICAL RULES — NEVER VIOLATE:
         typeof args.endAtIso === 'string' ? args.endAtIso : undefined
       );
 
-      const slots = getWindowAvailability(win.startAt, win.endAt, targetZone);
+      const slots = useSupabase
+        ? await sbGetWindowAvailability(win.startAt, win.endAt, targetZone)
+        : getWindowAvailability(win.startAt, win.endAt, targetZone);
       const ordered = slots
         .map((s) => {
           const prox = proximityMap.get(s.id);
@@ -652,7 +671,7 @@ CRITICAL RULES — NEVER VIOLATE:
     }
 
     if (name === 'get_busiest_parking_hours') {
-      const analytics = getAnalyticsData();
+      const analytics = useSupabase ? await sbGetAnalyticsData() : getAnalyticsData();
       const rankedHours = analytics.hourlyDemand
         .map((h) => ({
           hourLabel: h.hourLabel,
@@ -679,7 +698,9 @@ CRITICAL RULES — NEVER VIOLATE:
             'The visitor is not signed in. Invite them to click Sign In or Demo Driver to load their personal reservation summary.',
         };
       }
-      const list = getReservationsForUser(authUser.id);
+      const list = useSupabase
+        ? await sbGetReservationsForUser(authUser.id)
+        : getReservationsForUser(authUser.id);
       const counts = {
         total: list.length,
         reserved: list.filter((r) => r.status === 'reserved').length,
@@ -734,19 +755,21 @@ CRITICAL RULES — NEVER VIOLATE:
 
     if (functionCalls && functionCalls.length > 0 && modelContent) {
       workingContents.push(modelContent);
-      const responseParts: Part[] = functionCalls.map((fc) => {
-        const result = executeTool(
-          fc.name ?? 'unknown',
-          fc.args as Record<string, unknown> | undefined
-        );
-        return {
-          functionResponse: {
-            id: fc.id,
-            name: fc.name ?? 'unknown',
-            response: { result },
-          },
-        };
-      });
+      const responseParts: Part[] = await Promise.all(
+        functionCalls.map(async (fc) => {
+          const result = await executeTool(
+            fc.name ?? 'unknown',
+            fc.args as Record<string, unknown> | undefined
+          );
+          return {
+            functionResponse: {
+              id: fc.id,
+              name: fc.name ?? 'unknown',
+              response: { result },
+            },
+          };
+        })
+      );
       workingContents.push({
         role: 'user',
         parts: responseParts,
@@ -779,7 +802,9 @@ CRITICAL RULES — NEVER VIOLATE:
       const winKey = `${card.startAt}|${card.endAt}`;
       let availMap = windowCache.get(winKey);
       if (!availMap) {
-        const fresh = getWindowAvailability(card.startAt, card.endAt);
+        const fresh = useSupabase
+          ? await sbGetWindowAvailability(card.startAt, card.endAt)
+          : getWindowAvailability(card.startAt, card.endAt);
         availMap = new Map(fresh.map((s) => [s.id, s]));
         windowCache.set(winKey, availMap);
       }
@@ -797,6 +822,6 @@ CRITICAL RULES — NEVER VIOLATE:
     reply: finalReply,
     recommendations: verifiedRecommendations,
     toolsUsed: Array.from(toolsUsed),
-    sourceNotice: SOURCE_NOTICE,
+    sourceNotice,
   };
 }

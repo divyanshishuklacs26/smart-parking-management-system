@@ -92,12 +92,24 @@ CREATE TABLE IF NOT EXISTS public.notifications (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS public.activity_logs (
+  id BIGSERIAL PRIMARY KEY,
+  action TEXT NOT NULL,
+  entity_type TEXT NOT NULL,
+  entity_id TEXT NOT NULL,
+  actor_name TEXT NOT NULL,
+  actor_role TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 -- Indexes
 CREATE INDEX IF NOT EXISTS idx_parking_slots_zone ON public.parking_slots(zone_id, is_active);
 CREATE INDEX IF NOT EXISTS idx_reservations_user ON public.reservations(user_id, start_time DESC);
 CREATE INDEX IF NOT EXISTS idx_reservations_slot_status ON public.reservations(slot_id, status, start_time, end_time);
 CREATE INDEX IF NOT EXISTS idx_visits_slot_status ON public.visits(slot_id, status);
 CREATE INDEX IF NOT EXISTS idx_notifications_user ON public.notifications(user_id, is_read, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_activity_logs_created ON public.activity_logs(created_at DESC);
 
 -- ---------------------------------------------------------------------------
 -- 2. ROLE HELPERS & SECURITY TRIGGERS
@@ -230,6 +242,38 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION public.expire_stale_reservations()
+RETURNS INTEGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_count INTEGER := 0;
+BEGIN
+  WITH expired AS (
+    UPDATE public.reservations
+    SET status = 'expired'
+    WHERE status = 'confirmed' AND end_time <= NOW()
+    RETURNING reservation_code, slot_id, vehicle_number
+  ),
+  logged AS (
+    INSERT INTO public.activity_logs (action, entity_type, entity_id, actor_name, actor_role, summary)
+    SELECT
+      'expire',
+      'reservation',
+      reservation_code,
+      'System Scheduler',
+      'system',
+      'Expired unclaimed reservation ' || reservation_code || ' (' || vehicle_number || ') for slot ' || slot_id
+    FROM expired
+  )
+  SELECT COUNT(*) INTO v_count FROM expired;
+
+  RETURN v_count;
+END;
+$$;
+
 CREATE OR REPLACE FUNCTION public.create_reservation_safe(
   p_slot_id TEXT,
   p_driver_name TEXT,
@@ -263,13 +307,15 @@ BEGIN
     RAISE EXCEPTION 'Reservation duration must be between 15 minutes and 24 hours.' USING ERRCODE = '22023';
   END IF;
 
+  PERFORM public.expire_stale_reservations();
+
   -- Lock target slot row to serialize concurrent reservations on the same bay
   SELECT * INTO v_slot FROM public.parking_slots WHERE id = p_slot_id FOR UPDATE;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Parking slot does not exist.' USING ERRCODE = 'P0002';
   END IF;
-  IF NOT v_slot.is_active OR v_slot.manual_status = 'maintenance' THEN
-    RAISE EXCEPTION 'Slot is inactive or closed for maintenance.' USING ERRCODE = 'P0001';
+  IF NOT v_slot.is_active OR v_slot.manual_status IN ('maintenance', 'occupied_manual') THEN
+    RAISE EXCEPTION 'Slot is inactive, occupied at gate, or closed for maintenance.' USING ERRCODE = 'P0001';
   END IF;
   IF NOT public.slot_supports_vehicle(v_slot.vehicle_type, p_vehicle_type) THEN
     RAISE EXCEPTION 'Selected slot (%) does not support vehicle type (%).', v_slot.vehicle_type, p_vehicle_type USING ERRCODE = '22023';
@@ -286,7 +332,7 @@ BEGIN
   END IF;
 
   v_code := 'RES-' || TO_CHAR(NOW(), 'YYYY') || '-' || LPAD((FLOOR(RANDOM() * 900000 + 100000))::TEXT, 6, '0');
-  v_qr := 'CPQR.' || v_code || '.' || ENCODE(gen_random_bytes(12), 'base64');
+  v_qr := 'CPQR.' || v_code || '.' || REPLACE(TRANSLATE(ENCODE(gen_random_bytes(12), 'base64'), '+/', '-_'), '=', '');
 
   INSERT INTO public.reservations (
     reservation_code, user_id, slot_id, driver_name, vehicle_number, vehicle_type,
@@ -298,12 +344,27 @@ BEGIN
   )
   RETURNING * INTO v_row;
 
+  UPDATE public.profiles
+  SET vehicle_number = UPPER(trim(p_vehicle_number)),
+      vehicle_type = p_vehicle_type
+  WHERE id = v_uid AND vehicle_number = '';
+
   INSERT INTO public.notifications (user_id, title, message, entity_id)
   VALUES (
     v_uid,
     'Reservation Confirmed · ' || v_slot.slot_number,
     'Booking ' || v_code || ' confirmed for ' || UPPER(trim(p_vehicle_number)) || '.',
     v_code
+  );
+
+  INSERT INTO public.activity_logs (action, entity_type, entity_id, actor_name, actor_role, summary)
+  VALUES (
+    'reserve',
+    'reservation',
+    v_code,
+    trim(p_driver_name),
+    COALESCE(public.get_my_role(), 'driver'),
+    'Reserved slot ' || v_slot.slot_number || ' for ' || UPPER(trim(p_vehicle_number))
   );
 
   RETURN v_row;
@@ -563,6 +624,12 @@ CREATE POLICY notifications_select_own ON public.notifications
 DROP POLICY IF EXISTS notifications_update_own ON public.notifications;
 CREATE POLICY notifications_update_own ON public.notifications
   FOR UPDATE USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+
+-- ACTIVITY_LOGS (Attendant & Admin read)
+ALTER TABLE public.activity_logs ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS activity_logs_attendant_read ON public.activity_logs;
+CREATE POLICY activity_logs_attendant_read ON public.activity_logs
+  FOR SELECT USING (public.is_attendant_or_admin());
 
 -- ---------------------------------------------------------------------------
 -- 5. SUPABASE REALTIME PUBLICATION

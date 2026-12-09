@@ -1,5 +1,7 @@
 import crypto from 'crypto';
 import type { Request, Response, NextFunction } from 'express';
+import { isSupabaseConfigured } from './supabase.ts';
+import { sbVerifyBearerToken } from './supabase-backend.ts';
 import type { UserProfile, UserRole } from '../src/types/parking.ts';
 
 const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
@@ -31,7 +33,7 @@ export function timingSafeEqualStrings(a: string, b: string): boolean {
   return crypto.timingSafeEqual(digestA, digestB);
 }
 
-interface TokenPayload {
+export interface TokenPayload {
   sub: string;
   role: UserRole;
   name: string;
@@ -85,34 +87,73 @@ export function verifySessionToken(token: string): TokenPayload | null {
 
 export interface AuthenticatedRequest extends Request {
   authUser?: TokenPayload;
+  authProfile?: UserProfile;
+  accessToken?: string;
+  isSupabaseJwt?: boolean;
 }
 
-export function optionalAuth(req: AuthenticatedRequest, _res: Response, next: NextFunction) {
-  const authHeader = req.headers.authorization;
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    const token = authHeader.slice(7).trim();
-    const verified = verifySessionToken(token);
-    if (verified) {
-      req.authUser = verified;
-    }
+async function resolveBearerAuth(req: AuthenticatedRequest, token: string): Promise<boolean> {
+  if (isSupabaseConfigured()) {
+    const verified = await sbVerifyBearerToken(token);
+    if (!verified) return false;
+    req.authUser = {
+      sub: verified.sub,
+      role: verified.role,
+      name: verified.name,
+      email: verified.email,
+      exp: Date.now() + 1000 * 60 * 60,
+    };
+    req.authProfile = verified.profile;
+    req.accessToken = token;
+    req.isSupabaseJwt = verified.isSupabaseJwt;
+    return true;
   }
-  next();
+
+  const verified = verifySessionToken(token);
+  if (!verified) return false;
+  req.authUser = verified;
+  req.accessToken = token;
+  req.isSupabaseJwt = false;
+  return true;
 }
 
-export function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+export async function optionalAuth(req: AuthenticatedRequest, _res: Response, next: NextFunction) {
+  try {
+    const authHeader = req.headers.authorization;
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      const token = authHeader.slice(7).trim();
+      if (token) {
+        await resolveBearerAuth(req, token);
+      }
+    }
+    next();
+  } catch {
+    next();
+  }
+}
+
+export async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction) {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     res.status(401).json({ error: 'Authentication required. Please sign in.' });
     return;
   }
   const token = authHeader.slice(7).trim();
-  const verified = verifySessionToken(token);
-  if (!verified) {
-    res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
+  if (!token) {
+    res.status(401).json({ error: 'Authentication required. Please sign in.' });
     return;
   }
-  req.authUser = verified;
-  next();
+
+  try {
+    const ok = await resolveBearerAuth(req, token);
+    if (!ok) {
+      res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
+      return;
+    }
+    next();
+  } catch {
+    res.status(401).json({ error: 'Session verification failed. Please sign in again.' });
+  }
 }
 
 export function requireRole(...roles: UserRole[]) {

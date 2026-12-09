@@ -39,7 +39,53 @@ import {
   verifyPassword,
 } from './server/auth.ts';
 import { generateParkingRecommendation, runParkingAssistantChat } from './server/ai.ts';
+import { isSupabaseConfigured } from './server/supabase.ts';
+import {
+  BackendHttpError,
+  sbCancelReservation,
+  sbChangePassword,
+  sbCheckIn,
+  sbCheckOut,
+  sbClaimPrivilegedAccount,
+  sbCreateReservation,
+  sbCreateSlot,
+  sbCreateZone,
+  sbDeleteSlot,
+  sbDemoDriverLogin,
+  sbGetActivityLogs,
+  sbGetAnalyticsData,
+  sbGetNotifications,
+  sbGetParkingOverview,
+  sbGetPrivilegedStatus,
+  sbGetReservationsForUser,
+  sbGetWindowAvailability,
+  sbGetZones,
+  sbListUsers,
+  sbListVisits,
+  sbLoginPrivilegedAccount,
+  sbLoginWithPassword,
+  sbMarkNotificationsRead,
+  sbRegisterDriver,
+  sbReleaseReservation,
+  sbResetPassword,
+  sbSearchReservations,
+  sbSubscribeRealtime,
+  sbUpdateProfile,
+  sbUpdateSlot,
+  sbUpdateUserRole,
+  sbUpdateZone,
+  sbVerifyQr,
+} from './server/supabase-backend.ts';
 import type { ManualSlotStatus, SlotType, UserProfile, UserRole } from './src/types/parking.ts';
+
+function handleRouteError(res: ExpressResponse, err: unknown, fallbackMessage: string) {
+  if (err instanceof BackendHttpError) {
+    res.status(err.status).json({ error: err.message });
+    return;
+  }
+  const msg = err instanceof Error && err.message ? err.message : fallbackMessage;
+  res.status(500).json({ error: msg });
+}
 
 const PORT = 3000;
 
@@ -140,13 +186,16 @@ const VALID_MANUAL_STATUSES: ManualSlotStatus[] = ['auto', 'occupied_manual', 'm
 const VALID_USER_ROLES: UserRole[] = ['driver', 'attendant', 'admin'];
 
 export function createApp() {
-  initDatabase();
+  const useSupabase = isSupabaseConfigured();
+  if (!useSupabase) {
+    initDatabase();
+  }
 
-  const app = express();
+  const app = express() as express.Express & { cleanup?: () => void };
   app.use(express.json({ limit: '1mb' }));
 
   // -------------------------------------------------------------------------
-  // Real-Time Server-Sent Events (SSE) Broadcaster
+  // Real-Time Server-Sent Events (SSE) Broadcaster + Supabase Realtime Bridge
   // -------------------------------------------------------------------------
   const sseClients = new Set<ExpressResponse>();
 
@@ -165,6 +214,29 @@ export function createApp() {
       }
     }
   }
+
+  const unsubscribeRealtime = useSupabase
+    ? sbSubscribeRealtime((type, entityId) => broadcastParkingEvent(type, entityId))
+    : () => {};
+
+  app.cleanup = () => {
+    unsubscribeRealtime();
+    for (const client of sseClients) {
+      try {
+        client.end();
+      } catch {
+        // ignore
+      }
+    }
+    sseClients.clear();
+  };
+
+  app.get('/api/backend/status', (_req, res) => {
+    res.json({
+      engine: isSupabaseConfigured() ? 'supabase' : 'sqlite',
+      supabaseConfigured: isSupabaseConfigured(),
+    });
+  });
 
   app.get('/api/events', (req, res) => {
     res.setHeader('Content-Type', 'text/event-stream');
@@ -198,6 +270,15 @@ export function createApp() {
   // -------------------------------------------------------------------------
 
   app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
+    if (isSupabaseConfigured()) {
+      if (!req.authProfile) {
+        res.status(401).json({ error: 'Account not found.' });
+        return;
+      }
+      res.json({ user: req.authProfile });
+      return;
+    }
+
     const userRow = db
       .prepare(
         'SELECT id, name, email, role, vehicle_number, vehicle_type, student_id, phone FROM users WHERE id = ?'
@@ -211,7 +292,7 @@ export function createApp() {
     res.json({ user: toUserProfile(userRow) });
   });
 
-  app.patch('/api/auth/profile', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.patch('/api/auth/profile', requireAuth, async (req: AuthenticatedRequest, res) => {
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     const vehicleNumber =
       typeof req.body?.vehicleNumber === 'string'
@@ -237,6 +318,22 @@ export function createApp() {
       return;
     }
 
+    if (isSupabaseConfigured()) {
+      try {
+        const user = await sbUpdateProfile(req.authUser!.sub, {
+          name,
+          vehicleNumber,
+          vehicleType,
+          studentId,
+          phone,
+        });
+        res.json({ user });
+      } catch (err) {
+        handleRouteError(res, err, 'Failed to update profile.');
+      }
+      return;
+    }
+
     // Role is intentionally never updated from /api/auth/profile
     db.prepare(
       `UPDATE users SET name = ?, vehicle_number = ?, vehicle_type = ?, student_id = ?, phone = ? WHERE id = ?`
@@ -251,13 +348,28 @@ export function createApp() {
     res.json({ user: toUserProfile(updated) });
   });
 
-  app.post('/api/auth/change-password', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/auth/change-password', requireAuth, async (req: AuthenticatedRequest, res) => {
     const currentPassword =
       typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
     const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
 
     if (newPassword.length < 8) {
       res.status(400).json({ error: 'New password must be at least 8 characters long.' });
+      return;
+    }
+
+    if (isSupabaseConfigured()) {
+      try {
+        const result = await sbChangePassword(
+          req.authUser!.sub,
+          req.authUser!.email,
+          currentPassword,
+          newPassword
+        );
+        res.json(result);
+      } catch (err) {
+        handleRouteError(res, err, 'Failed to update password.');
+      }
       return;
     }
 
@@ -283,7 +395,7 @@ export function createApp() {
     res.json({ updated: true });
   });
 
-  app.post('/api/auth/register', (req, res) => {
+  app.post('/api/auth/register', async (req, res) => {
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
@@ -319,6 +431,24 @@ export function createApp() {
       return;
     }
 
+    if (isSupabaseConfigured()) {
+      try {
+        const result = await sbRegisterDriver({
+          name,
+          email,
+          password,
+          vehicleNumber,
+          vehicleType,
+          studentId,
+          phone,
+        });
+        res.status(201).json(result);
+      } catch (err) {
+        handleRouteError(res, err, 'Unable to create driver account.');
+      }
+      return;
+    }
+
     const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
     if (existing) {
       res.status(409).json({ error: 'An account with this email already exists.' });
@@ -349,12 +479,22 @@ export function createApp() {
     res.status(201).json({ token, user });
   });
 
-  app.post('/api/auth/login', (req, res) => {
+  app.post('/api/auth/login', async (req, res) => {
     const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
     if (!email || !password) {
       res.status(400).json({ error: 'Email and password are required.' });
+      return;
+    }
+
+    if (isSupabaseConfigured()) {
+      try {
+        const result = await sbLoginWithPassword(email, password);
+        res.json(result);
+      } catch (err) {
+        handleRouteError(res, err, 'Invalid email or password.');
+      }
       return;
     }
 
@@ -374,7 +514,40 @@ export function createApp() {
     res.json({ token, user });
   });
 
-  app.post('/api/auth/demo-driver', (_req, res) => {
+  app.post('/api/auth/reset-password', async (req, res) => {
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+
+    if (!isSupabaseConfigured()) {
+      res.status(400).json({
+        error:
+          'Password reset emails require Supabase Auth configuration. Signed-in users can update passwords in Settings.',
+      });
+      return;
+    }
+
+    try {
+      const result = await sbResetPassword(email);
+      res.json(result);
+    } catch (err) {
+      handleRouteError(res, err, 'Unable to send password reset email.');
+    }
+  });
+
+  app.post('/api/auth/demo-driver', async (_req, res) => {
+    if (isSupabaseConfigured()) {
+      try {
+        const result = await sbDemoDriverLogin();
+        res.json(result);
+      } catch (err) {
+        handleRouteError(res, err, 'Demo driver profile is unavailable.');
+      }
+      return;
+    }
+
     const row = db
       .prepare(
         `SELECT id, name, email, role, vehicle_number, vehicle_type, student_id, phone
@@ -392,7 +565,20 @@ export function createApp() {
     res.json({ token, user });
   });
 
-  app.get('/api/auth/attendant/status', (_req, res) => {
+  app.get('/api/auth/attendant/status', async (_req, res) => {
+    if (isSupabaseConfigured()) {
+      try {
+        const status = await sbGetPrivilegedStatus('attendant');
+        res.json({
+          hasPasscodeEnv: status.hasPasscodeEnv,
+          hasClaimedAttendant: status.hasClaimed,
+        });
+      } catch (err) {
+        handleRouteError(res, err, 'Unable to check attendant status.');
+      }
+      return;
+    }
+
     const hasPasscodeEnv = Boolean(process.env.ATTENDANT_PASSCODE?.trim());
     const row = db
       .prepare(`SELECT COUNT(*) AS count FROM users WHERE role = 'attendant' AND password_hash IS NOT NULL`)
@@ -403,7 +589,7 @@ export function createApp() {
     });
   });
 
-  app.post('/api/auth/attendant/claim', (req, res) => {
+  app.post('/api/auth/attendant/claim', async (req, res) => {
     const envPasscode = process.env.ATTENDANT_PASSCODE?.trim();
     if (envPasscode) {
       res.status(403).json({
@@ -426,6 +612,16 @@ export function createApp() {
     }
     if (password.length < 8) {
       res.status(400).json({ error: 'Attendant password must be at least 8 characters.' });
+      return;
+    }
+
+    if (isSupabaseConfigured()) {
+      try {
+        const result = await sbClaimPrivilegedAccount('attendant', name, email, password);
+        res.status(201).json(result);
+      } catch (err) {
+        handleRouteError(res, err, 'Failed to initialize attendant account.');
+      }
       return;
     }
 
@@ -488,11 +684,21 @@ export function createApp() {
     }
   });
 
-  app.post('/api/auth/attendant/login', (req, res) => {
+  app.post('/api/auth/attendant/login', async (req, res) => {
     const envPasscode = process.env.ATTENDANT_PASSCODE?.trim();
     const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
     const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+    if (isSupabaseConfigured()) {
+      try {
+        const result = await sbLoginPrivilegedAccount('attendant', { passcode, email, password });
+        res.json(result);
+      } catch (err) {
+        handleRouteError(res, err, 'Invalid attendant credentials.');
+      }
+      return;
+    }
 
     if (envPasscode) {
       if (!passcode || !timingSafeEqualStrings(passcode, envPasscode)) {
@@ -550,7 +756,20 @@ export function createApp() {
     res.json({ token, user });
   });
 
-  app.get('/api/auth/admin/status', (_req, res) => {
+  app.get('/api/auth/admin/status', async (_req, res) => {
+    if (isSupabaseConfigured()) {
+      try {
+        const status = await sbGetPrivilegedStatus('admin');
+        res.json({
+          hasPasscodeEnv: status.hasPasscodeEnv,
+          hasClaimedAdmin: status.hasClaimed,
+        });
+      } catch (err) {
+        handleRouteError(res, err, 'Unable to check admin status.');
+      }
+      return;
+    }
+
     const hasPasscodeEnv = Boolean(process.env.ADMIN_PASSCODE?.trim());
     const row = db
       .prepare(`SELECT COUNT(*) AS count FROM users WHERE role = 'admin' AND password_hash IS NOT NULL`)
@@ -561,7 +780,7 @@ export function createApp() {
     });
   });
 
-  app.post('/api/auth/admin/claim', (req, res) => {
+  app.post('/api/auth/admin/claim', async (req, res) => {
     const envPasscode = process.env.ADMIN_PASSCODE?.trim();
     if (envPasscode) {
       res.status(403).json({
@@ -584,6 +803,16 @@ export function createApp() {
     }
     if (password.length < 8) {
       res.status(400).json({ error: 'Administrator password must be at least 8 characters.' });
+      return;
+    }
+
+    if (isSupabaseConfigured()) {
+      try {
+        const result = await sbClaimPrivilegedAccount('admin', name, email, password);
+        res.status(201).json(result);
+      } catch (err) {
+        handleRouteError(res, err, 'Failed to initialize administrator account.');
+      }
       return;
     }
 
@@ -646,11 +875,21 @@ export function createApp() {
     }
   });
 
-  app.post('/api/auth/admin/login', (req, res) => {
+  app.post('/api/auth/admin/login', async (req, res) => {
     const envPasscode = process.env.ADMIN_PASSCODE?.trim();
     const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
     const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+    if (isSupabaseConfigured()) {
+      try {
+        const result = await sbLoginPrivilegedAccount('admin', { passcode, email, password });
+        res.json(result);
+      } catch (err) {
+        handleRouteError(res, err, 'Invalid administrator credentials.');
+      }
+      return;
+    }
 
     if (envPasscode) {
       if (!passcode || !timingSafeEqualStrings(passcode, envPasscode)) {
@@ -712,17 +951,32 @@ export function createApp() {
   // Parking Overview, Zones & Slots Routes
   // -------------------------------------------------------------------------
 
-  app.get('/api/overview', optionalAuth, (req: AuthenticatedRequest, res) => {
+  app.get('/api/overview', optionalAuth, async (req: AuthenticatedRequest, res) => {
     const isPrivileged = req.authUser?.role === 'attendant' || req.authUser?.role === 'admin';
-    const overview = getParkingOverview(isPrivileged);
-    res.json(overview);
+    if (isSupabaseConfigured()) {
+      try {
+        res.json(await sbGetParkingOverview(isPrivileged));
+      } catch (err) {
+        handleRouteError(res, err, 'Unable to load parking overview.');
+      }
+      return;
+    }
+    res.json(getParkingOverview(isPrivileged));
   });
 
-  app.get('/api/zones', (_req, res) => {
+  app.get('/api/zones', async (_req, res) => {
+    if (isSupabaseConfigured()) {
+      try {
+        res.json({ zones: await sbGetZones() });
+      } catch (err) {
+        handleRouteError(res, err, 'Unable to load parking zones.');
+      }
+      return;
+    }
     res.json({ zones: getAllZones() });
   });
 
-  app.post('/api/zones', requireAuth, requireRole('admin'), (req: AuthenticatedRequest, res) => {
+  app.post('/api/zones', requireAuth, requireRole('admin'), async (req: AuthenticatedRequest, res) => {
     const label = typeof req.body?.label === 'string' ? req.body.label.trim() : '';
     const description =
       typeof req.body?.description === 'string' ? req.body.description.trim() : '';
@@ -739,6 +993,20 @@ export function createApp() {
 
     if (!id || !label) {
       res.status(400).json({ error: 'Zone name and valid identifier are required.' });
+      return;
+    }
+
+    if (isSupabaseConfigured()) {
+      try {
+        const zone = await sbCreateZone(
+          { id, label, description, distanceLabel },
+          { name: req.authUser!.name, role: req.authUser!.role }
+        );
+        broadcastParkingEvent('zone_created', id);
+        res.status(201).json({ zone });
+      } catch (err) {
+        handleRouteError(res, err, 'Failed to create zone.');
+      }
       return;
     }
 
@@ -761,8 +1029,30 @@ export function createApp() {
     res.status(201).json({ zone });
   });
 
-  app.patch('/api/zones/:id', requireAuth, requireRole('admin'), (req: AuthenticatedRequest, res) => {
+  app.patch('/api/zones/:id', requireAuth, requireRole('admin'), async (req: AuthenticatedRequest, res) => {
     const zoneId = req.params.id;
+
+    if (isSupabaseConfigured()) {
+      try {
+        const updated = await sbUpdateZone(
+          zoneId,
+          {
+            label: typeof req.body?.label === 'string' ? req.body.label : undefined,
+            description:
+              typeof req.body?.description === 'string' ? req.body.description : undefined,
+            distanceLabel:
+              typeof req.body?.distanceLabel === 'string' ? req.body.distanceLabel : undefined,
+          },
+          { name: req.authUser!.name, role: req.authUser!.role }
+        );
+        broadcastParkingEvent('zone_updated', zoneId);
+        res.json({ zone: updated });
+      } catch (err) {
+        handleRouteError(res, err, 'Failed to update zone.');
+      }
+      return;
+    }
+
     const existing = db
       .prepare('SELECT id, label, description, distance_label FROM zones WHERE id = ?')
       .get(zoneId) as
@@ -800,42 +1090,65 @@ export function createApp() {
     res.json({ zone: updated });
   });
 
-  app.get('/api/analytics', (req, res) => {
+  app.get('/api/analytics', async (req, res) => {
     const opts = parseAnalyticsQuery(req.query as Record<string, unknown>);
+    if (isSupabaseConfigured()) {
+      try {
+        res.json({ analytics: await sbGetAnalyticsData(opts) });
+      } catch (err) {
+        handleRouteError(res, err, 'Unable to compute analytics.');
+      }
+      return;
+    }
     res.json({ analytics: getAnalyticsData(opts) });
   });
 
-  app.get('/api/analytics/export', (req, res) => {
+  app.get('/api/analytics/export', async (req, res) => {
     const opts = parseAnalyticsQuery(req.query as Record<string, unknown>);
-    const analytics = getAnalyticsData(opts);
-    const csv = buildAnalyticsCsvReport(analytics);
-    const safeStart = analytics.filters.startDate.replace(/[^0-9-]/g, '');
-    const safeEnd = analytics.filters.endDate.replace(/[^0-9-]/g, '');
-    const safeZone = analytics.filters.zoneId.replace(/[^a-zA-Z0-9-]/g, '');
-    const filename = `campuspark-analytics-${safeStart}-to-${safeEnd}-${safeZone}.csv`;
+    try {
+      const analytics = isSupabaseConfigured()
+        ? await sbGetAnalyticsData(opts)
+        : getAnalyticsData(opts);
+      const csv = buildAnalyticsCsvReport(analytics);
+      const safeStart = analytics.filters.startDate.replace(/[^0-9-]/g, '');
+      const safeEnd = analytics.filters.endDate.replace(/[^0-9-]/g, '');
+      const safeZone = analytics.filters.zoneId.replace(/[^a-zA-Z0-9-]/g, '');
+      const filename = `campuspark-analytics-${safeStart}-to-${safeEnd}-${safeZone}.csv`;
 
-    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-    res.send(csv);
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      res.send(csv);
+    } catch (err) {
+      handleRouteError(res, err, 'Unable to export analytics report.');
+    }
   });
 
-  app.get('/api/notifications', optionalAuth, (req: AuthenticatedRequest, res) => {
-    const notifications = getNotificationsForUser(
-      req.authUser?.sub ?? null,
-      req.authUser?.role ?? null
-    );
-    res.json({
-      notifications,
-      unreadCount: notifications.filter((n) => n.unread).length,
-    });
+  app.get('/api/notifications', optionalAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const notifications = isSupabaseConfigured()
+        ? await sbGetNotifications(req.authUser?.sub ?? null, req.authUser?.role ?? null)
+        : getNotificationsForUser(req.authUser?.sub ?? null, req.authUser?.role ?? null);
+      res.json({
+        notifications,
+        unreadCount: notifications.filter((n) => n.unread).length,
+      });
+    } catch (err) {
+      handleRouteError(res, err, 'Unable to fetch notifications.');
+    }
   });
 
-  app.post('/api/notifications/read', requireAuth, (req: AuthenticatedRequest, res) => {
-    const readAt = markNotificationsRead(req.authUser!.sub);
-    res.json({ readAt });
+  app.post('/api/notifications/read', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const readAt = isSupabaseConfigured()
+        ? await sbMarkNotificationsRead(req.authUser!.sub)
+        : markNotificationsRead(req.authUser!.sub);
+      res.json({ readAt });
+    } catch (err) {
+      handleRouteError(res, err, 'Unable to mark notifications read.');
+    }
   });
 
-  app.get('/api/slots/availability', (req, res) => {
+  app.get('/api/slots/availability', async (req, res) => {
     const startAt = typeof req.query.startAt === 'string' ? req.query.startAt : '';
     const endAt = typeof req.query.endAt === 'string' ? req.query.endAt : '';
     const zoneId =
@@ -857,16 +1170,20 @@ export function createApp() {
       return;
     }
 
-    const slots = getWindowAvailability(
-      new Date(startMs).toISOString(),
-      new Date(endMs).toISOString(),
-      zoneId,
-      vehicleType
-    );
-    res.json({ slots });
+    const startIso = new Date(startMs).toISOString();
+    const endIso = new Date(endMs).toISOString();
+
+    try {
+      const slots = isSupabaseConfigured()
+        ? await sbGetWindowAvailability(startIso, endIso, zoneId, vehicleType)
+        : getWindowAvailability(startIso, endIso, zoneId, vehicleType);
+      res.json({ slots });
+    } catch (err) {
+      handleRouteError(res, err, 'Unable to check slot availability.');
+    }
   });
 
-  app.post('/api/slots', requireAuth, requireRole('admin'), (req: AuthenticatedRequest, res) => {
+  app.post('/api/slots', requireAuth, requireRole('admin'), async (req: AuthenticatedRequest, res) => {
     const zoneId = typeof req.body?.zoneId === 'string' ? req.body.zoneId.trim() : '';
     const label = typeof req.body?.label === 'string' ? req.body.label.trim().toUpperCase() : '';
     const type = req.body?.type as SlotType;
@@ -877,6 +1194,20 @@ export function createApp() {
     }
     if (!VALID_SLOT_TYPES.includes(type)) {
       res.status(400).json({ error: 'Invalid slot type.' });
+      return;
+    }
+
+    if (isSupabaseConfigured()) {
+      try {
+        const slot = await sbCreateSlot(
+          { zoneId, label, type },
+          { name: req.authUser!.name, role: req.authUser!.role }
+        );
+        broadcastParkingEvent('slot_created', label);
+        res.status(201).json({ slot });
+      } catch (err) {
+        handleRouteError(res, err, 'Failed to create slot.');
+      }
       return;
     }
 
@@ -914,8 +1245,41 @@ export function createApp() {
     });
   });
 
-  app.patch('/api/slots/:id', requireAuth, requireRole('admin'), (req: AuthenticatedRequest, res) => {
+  app.patch('/api/slots/:id', requireAuth, requireRole('admin'), async (req: AuthenticatedRequest, res) => {
     const slotId = req.params.id;
+    const reqType = req.body?.type as SlotType | undefined;
+    const reqManualStatus = req.body?.manualStatus as ManualSlotStatus | undefined;
+
+    if (reqType !== undefined && !VALID_SLOT_TYPES.includes(reqType)) {
+      res.status(400).json({ error: 'Invalid slot type.' });
+      return;
+    }
+    if (reqManualStatus !== undefined && !VALID_MANUAL_STATUSES.includes(reqManualStatus)) {
+      res.status(400).json({ error: 'Invalid manual slot status.' });
+      return;
+    }
+
+    if (isSupabaseConfigured()) {
+      try {
+        const slot = await sbUpdateSlot(
+          slotId,
+          {
+            type: reqType,
+            manualStatus: reqManualStatus,
+            zoneId: typeof req.body?.zoneId === 'string' ? req.body.zoneId : undefined,
+            isActive: typeof req.body?.isActive === 'boolean' ? req.body.isActive : undefined,
+          },
+          { name: req.authUser!.name, role: req.authUser!.role },
+          req.isSupabaseJwt ? req.accessToken : undefined
+        );
+        broadcastParkingEvent(slot.isActive ? 'slot_updated' : 'slot_deactivated', slotId);
+        res.json({ slot });
+      } catch (err) {
+        handleRouteError(res, err, 'Failed to update slot.');
+      }
+      return;
+    }
+
     const existing = db
       .prepare('SELECT id, zone_id, label, type, is_active, manual_status FROM slots WHERE id = ?')
       .get(slotId) as
@@ -946,15 +1310,6 @@ export function createApp() {
           ? 1
           : 0
         : existing.is_active;
-
-    if (!VALID_SLOT_TYPES.includes(nextType)) {
-      res.status(400).json({ error: 'Invalid slot type.' });
-      return;
-    }
-    if (!VALID_MANUAL_STATUSES.includes(nextManualStatus)) {
-      res.status(400).json({ error: 'Invalid manual slot status.' });
-      return;
-    }
 
     expireStaleReservations();
 
@@ -1011,8 +1366,22 @@ export function createApp() {
     });
   });
 
-  app.delete('/api/slots/:id', requireAuth, requireRole('admin'), (req: AuthenticatedRequest, res) => {
+  app.delete('/api/slots/:id', requireAuth, requireRole('admin'), async (req: AuthenticatedRequest, res) => {
     const slotId = req.params.id;
+    if (isSupabaseConfigured()) {
+      try {
+        const result = await sbDeleteSlot(slotId, {
+          name: req.authUser!.name,
+          role: req.authUser!.role,
+        });
+        broadcastParkingEvent('slot_deleted', slotId);
+        res.json(result);
+      } catch (err) {
+        handleRouteError(res, err, 'Failed to delete slot.');
+      }
+      return;
+    }
+
     const existing = db.prepare('SELECT id, zone_id, label FROM slots WHERE id = ?').get(slotId) as
       | { id: string; zone_id: string; label: string }
       | undefined;
@@ -1055,7 +1424,16 @@ export function createApp() {
   // Reservations & Gate Visits Routes
   // -------------------------------------------------------------------------
 
-  app.get('/api/reservations/mine', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.get('/api/reservations/mine', requireAuth, async (req: AuthenticatedRequest, res) => {
+    if (isSupabaseConfigured()) {
+      try {
+        res.json({ reservations: await sbGetReservationsForUser(req.authUser!.sub) });
+      } catch (err) {
+        handleRouteError(res, err, 'Unable to load reservations.');
+      }
+      return;
+    }
+
     expireStaleReservations();
     const rows = db
       .prepare(`${RESERVATION_SELECT_SQL} WHERE r.user_id = ? ORDER BY r.start_at DESC`)
@@ -1068,11 +1446,20 @@ export function createApp() {
     '/api/reservations/search',
     requireAuth,
     requireRole('attendant', 'admin'),
-    (req, res) => {
-      expireStaleReservations();
+    async (req, res) => {
       const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
       const status = typeof req.query.status === 'string' ? req.query.status.trim() : '';
 
+      if (isSupabaseConfigured()) {
+        try {
+          res.json({ reservations: await sbSearchReservations(q, status) });
+        } catch (err) {
+          handleRouteError(res, err, 'Unable to search reservations.');
+        }
+        return;
+      }
+
+      expireStaleReservations();
       const whereClauses: string[] = [];
       const params: string[] = [];
 
@@ -1098,7 +1485,7 @@ export function createApp() {
     }
   );
 
-  app.post('/api/reservations', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/reservations', requireAuth, async (req: AuthenticatedRequest, res) => {
     const slotId = typeof req.body?.slotId === 'string' ? req.body.slotId.trim() : '';
     const driverName = typeof req.body?.driverName === 'string' ? req.body.driverName.trim() : '';
     const vehicleNumber =
@@ -1152,6 +1539,31 @@ export function createApp() {
 
     const startAt = new Date(startMs).toISOString();
     const endAt = new Date(endMs).toISOString();
+
+    if (isSupabaseConfigured()) {
+      try {
+        const reservation = await sbCreateReservation(
+          {
+            userId: req.authUser!.sub,
+            role: req.authUser!.role,
+            slotId,
+            driverName,
+            vehicleNumber,
+            vehicleType,
+            startAt,
+            endAt,
+            notes,
+          },
+          req.accessToken ?? '',
+          Boolean(req.isSupabaseJwt)
+        );
+        broadcastParkingEvent('reservation_created', reservation.id);
+        res.status(201).json({ reservation });
+      } catch (err) {
+        handleRouteError(res, err, 'Could not complete reservation. Please try again.');
+      }
+      return;
+    }
 
     try {
       const createdId = db.transaction(() => {
@@ -1292,8 +1704,24 @@ export function createApp() {
     }
   });
 
-  app.post('/api/reservations/:id/cancel', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/reservations/:id/cancel', requireAuth, async (req: AuthenticatedRequest, res) => {
     const resId = req.params.id;
+    if (isSupabaseConfigured()) {
+      try {
+        const reservation = await sbCancelReservation(
+          resId,
+          { id: req.authUser!.sub, name: req.authUser!.name, role: req.authUser!.role },
+          req.accessToken ?? '',
+          Boolean(req.isSupabaseJwt)
+        );
+        broadcastParkingEvent('reservation_cancelled', reservation.id);
+        res.json({ reservation });
+      } catch (err) {
+        handleRouteError(res, err, 'Could not cancel reservation.');
+      }
+      return;
+    }
+
     expireStaleReservations();
 
     const existing = getReservationById(resId);
@@ -1339,8 +1767,23 @@ export function createApp() {
     res.json({ reservation: getReservationById(resId) });
   });
 
-  app.post('/api/reservations/:id/release', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/reservations/:id/release', requireAuth, async (req: AuthenticatedRequest, res) => {
     const resId = req.params.id;
+    if (isSupabaseConfigured()) {
+      try {
+        const reservation = await sbReleaseReservation(resId, {
+          id: req.authUser!.sub,
+          name: req.authUser!.name,
+          role: req.authUser!.role,
+        });
+        broadcastParkingEvent('reservation_released', reservation.id);
+        res.json({ reservation });
+      } catch (err) {
+        handleRouteError(res, err, 'Could not release reservation.');
+      }
+      return;
+    }
+
     expireStaleReservations();
 
     const existing = getReservationById(resId);
@@ -1405,7 +1848,7 @@ export function createApp() {
     '/api/reservations/verify-qr',
     requireAuth,
     requireRole('attendant', 'admin'),
-    (req: AuthenticatedRequest, res) => {
+    async (req: AuthenticatedRequest, res) => {
       const qrPayloadRaw = typeof req.body?.qrPayload === 'string' ? req.body.qrPayload.trim() : '';
       const manualIdRaw =
         typeof req.body?.reservationId === 'string'
@@ -1416,6 +1859,16 @@ export function createApp() {
         res
           .status(400)
           .json({ error: 'Provide either a scanned QR code payload or a reservation ID.' });
+        return;
+      }
+
+      if (isSupabaseConfigured()) {
+        try {
+          const verification = await sbVerifyQr(qrPayloadRaw, manualIdRaw);
+          res.json(verification);
+        } catch (err) {
+          handleRouteError(res, err, 'Verification failed.');
+        }
         return;
       }
 
@@ -1500,10 +1953,27 @@ export function createApp() {
     '/api/reservations/:id/check-in',
     requireAuth,
     requireRole('attendant', 'admin'),
-    (req: AuthenticatedRequest, res) => {
+    async (req: AuthenticatedRequest, res) => {
       const resId = req.params.id;
       const suppliedQrToken =
         typeof req.body?.qrToken === 'string' ? req.body.qrToken.trim() : '';
+
+      if (isSupabaseConfigured()) {
+        try {
+          const reservation = await sbCheckIn(
+            resId,
+            suppliedQrToken,
+            { id: req.authUser!.sub, name: req.authUser!.name, role: req.authUser!.role },
+            req.accessToken ?? '',
+            Boolean(req.isSupabaseJwt)
+          );
+          broadcastParkingEvent('vehicle_entered', reservation.id);
+          res.json({ reservation });
+        } catch (err) {
+          handleRouteError(res, err, 'Check-in could not be completed.');
+        }
+        return;
+      }
 
       try {
         db.transaction(() => {
@@ -1591,8 +2061,24 @@ export function createApp() {
     '/api/reservations/:id/check-out',
     requireAuth,
     requireRole('attendant', 'admin'),
-    (req: AuthenticatedRequest, res) => {
+    async (req: AuthenticatedRequest, res) => {
       const resId = req.params.id;
+
+      if (isSupabaseConfigured()) {
+        try {
+          const reservation = await sbCheckOut(
+            resId,
+            { id: req.authUser!.sub, name: req.authUser!.name, role: req.authUser!.role },
+            req.accessToken ?? '',
+            Boolean(req.isSupabaseJwt)
+          );
+          broadcastParkingEvent('vehicle_exited', reservation.id);
+          res.json({ reservation });
+        } catch (err) {
+          handleRouteError(res, err, 'Check-out could not be completed.');
+        }
+        return;
+      }
 
       try {
         db.transaction(() => {
@@ -1675,7 +2161,16 @@ export function createApp() {
     }
   );
 
-  app.get('/api/activity', requireAuth, requireRole('attendant', 'admin'), (_req, res) => {
+  app.get('/api/activity', requireAuth, requireRole('attendant', 'admin'), async (_req, res) => {
+    if (isSupabaseConfigured()) {
+      try {
+        res.json({ activity: await sbGetActivityLogs() });
+      } catch (err) {
+        handleRouteError(res, err, 'Unable to load activity log.');
+      }
+      return;
+    }
+
     expireStaleReservations();
     const rows = db
       .prepare(
@@ -1711,7 +2206,15 @@ export function createApp() {
   // Admin User, Role & Visit Management Routes
   // -------------------------------------------------------------------------
 
-  app.get('/api/admin/users', requireAuth, requireRole('admin'), (_req, res) => {
+  app.get('/api/admin/users', requireAuth, requireRole('admin'), async (_req, res) => {
+    if (isSupabaseConfigured()) {
+      try {
+        res.json({ users: await sbListUsers() });
+      } catch (err) {
+        handleRouteError(res, err, 'Unable to load users.');
+      }
+      return;
+    }
     res.json({ users: listAllUsers() });
   });
 
@@ -1719,7 +2222,7 @@ export function createApp() {
     '/api/admin/users/:id/role',
     requireAuth,
     requireRole('admin'),
-    (req: AuthenticatedRequest, res) => {
+    async (req: AuthenticatedRequest, res) => {
       const targetUserId = req.params.id;
       const nextRole = req.body?.role as UserRole;
 
@@ -1730,6 +2233,20 @@ export function createApp() {
 
       if (targetUserId === req.authUser!.sub && nextRole !== 'admin') {
         res.status(400).json({ error: 'Administrators cannot demote their own active account.' });
+        return;
+      }
+
+      if (isSupabaseConfigured()) {
+        try {
+          const result = await sbUpdateUserRole(targetUserId, nextRole, {
+            id: req.authUser!.sub,
+            name: req.authUser!.name,
+            role: req.authUser!.role,
+          });
+          res.json(result);
+        } catch (err) {
+          handleRouteError(res, err, 'Unable to update user role.');
+        }
         return;
       }
 
@@ -1755,7 +2272,15 @@ export function createApp() {
     }
   );
 
-  app.get('/api/admin/visits', requireAuth, requireRole('admin'), (_req, res) => {
+  app.get('/api/admin/visits', requireAuth, requireRole('admin'), async (_req, res) => {
+    if (isSupabaseConfigured()) {
+      try {
+        res.json({ visits: await sbListVisits() });
+      } catch (err) {
+        handleRouteError(res, err, 'Unable to load visit records.');
+      }
+      return;
+    }
     res.json({ visits: listAllVisits() });
   });
 
@@ -1784,8 +2309,11 @@ export function createApp() {
     try {
       const startAt = new Date(startMs).toISOString();
       const endAt = new Date(endMs).toISOString();
-      const zones = getAllZones();
-      const allWindowAvailability = getWindowAvailability(startAt, endAt, undefined, vehicleType);
+      const useSupabase = isSupabaseConfigured();
+      const zones = useSupabase ? await sbGetZones() : getAllZones();
+      const allWindowAvailability = useSupabase
+        ? await sbGetWindowAvailability(startAt, endAt, undefined, vehicleType)
+        : getWindowAvailability(startAt, endAt, undefined, vehicleType);
 
       const recommendation = await generateParkingRecommendation({
         requestedZoneId: zoneId,
@@ -1850,25 +2378,37 @@ export function createApp() {
     } | null = null;
 
     if (req.authUser?.sub) {
-      const userRow = db
-        .prepare('SELECT id, name, role, vehicle_type, vehicle_number FROM users WHERE id = ?')
-        .get(req.authUser.sub) as
-        | {
-            id: string;
-            name: string;
-            role: string;
-            vehicle_type: string;
-            vehicle_number: string;
-          }
-        | undefined;
-      if (userRow) {
-        authUser = {
-          id: userRow.id,
-          name: userRow.name,
-          role: userRow.role,
-          vehicleType: userRow.vehicle_type,
-          vehicleNumber: userRow.vehicle_number,
-        };
+      if (isSupabaseConfigured()) {
+        if (req.authProfile) {
+          authUser = {
+            id: req.authProfile.id,
+            name: req.authProfile.name,
+            role: req.authProfile.role,
+            vehicleType: req.authProfile.vehicleType,
+            vehicleNumber: req.authProfile.vehicleNumber,
+          };
+        }
+      } else {
+        const userRow = db
+          .prepare('SELECT id, name, role, vehicle_type, vehicle_number FROM users WHERE id = ?')
+          .get(req.authUser.sub) as
+          | {
+              id: string;
+              name: string;
+              role: string;
+              vehicle_type: string;
+              vehicle_number: string;
+            }
+          | undefined;
+        if (userRow) {
+          authUser = {
+            id: userRow.id,
+            name: userRow.name,
+            role: userRow.role,
+            vehicleType: userRow.vehicle_type,
+            vehicleNumber: userRow.vehicle_number,
+          };
+        }
       }
     }
 
