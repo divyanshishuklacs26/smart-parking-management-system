@@ -6,7 +6,7 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
-    base: '/AI-storyteller-website/',
+    base: base: '/smart_parking_management_system/',
     plugins: [
       react(),
       tailwindcss(),
