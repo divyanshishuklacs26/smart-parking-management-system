@@ -36,7 +36,7 @@ import type { ManualSlotStatus, SlotType, UserProfile } from './src/types/parkin
 initDatabase();
 
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 app.use(express.json({ limit: '1mb' }));
 
