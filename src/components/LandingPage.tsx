@@ -18,7 +18,7 @@ interface LandingPageProps {
   overview: OverviewResponse | null;
   user: UserProfile | null;
   onNavigate: (page: AppPage, zoneId?: string) => void;
-  onOpenAuth: (mode: 'driver-login' | 'driver-register' | 'attendant') => void;
+  onOpenAuth: (mode: 'driver-login' | 'driver-register' | 'attendant' | 'admin') => void;
 }
 
 export function LandingPage({
@@ -30,7 +30,7 @@ export function LandingPage({
   const [heroImgFailed, setHeroImgFailed] = useState(false);
   const [zoneImgFailed, setZoneImgFailed] = useState(false);
 
-  const total = overview?.summary.total ?? 24;
+  const total = overview?.summary.total ?? 30;
   const available = overview?.summary.available ?? 0;
   const occupied = overview?.summary.occupied ?? 0;
   const reserved = overview?.summary.reserved ?? 0;
@@ -157,7 +157,7 @@ export function LandingPage({
                       <Car className="w-10 h-10 text-blue-400 mb-3" />
                       <p className="text-sm font-semibold text-white">University Campus Parking Plaza</p>
                       <p className="text-xs text-slate-400 mt-1">
-                        3 zones · 24 managed slots · Verified reservation schedules
+                        3 zones · 30 managed slots · Verified reservation schedules
                       </p>
                     </div>
                   )}

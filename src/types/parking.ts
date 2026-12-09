@@ -1,4 +1,4 @@
-export type UserRole = 'driver' | 'attendant';
+export type UserRole = 'driver' | 'attendant' | 'admin';
 
 export type SlotType = 'standard' | 'ev' | 'accessible' | 'compact';
 export type ManualSlotStatus = 'auto' | 'occupied_manual' | 'maintenance';
@@ -18,6 +18,8 @@ export interface UserProfile {
   role: UserRole;
   vehicleNumber: string;
   vehicleType: string;
+  studentId?: string;
+  phone?: string;
 }
 
 export interface Zone {
@@ -25,6 +27,7 @@ export interface Zone {
   label: string;
   description: string;
   distanceLabel: string;
+  totalSlots?: number;
 }
 
 export interface SlotOverview {
@@ -33,6 +36,7 @@ export interface SlotOverview {
   zoneLabel: string;
   label: string;
   type: SlotType;
+  isActive: boolean;
   manualStatus: ManualSlotStatus;
   currentStatus: DerivedSlotStatus;
   activeReservation: {
@@ -64,6 +68,7 @@ export interface ReservationRecord {
   notes: string;
   qrToken: string;
   createdAt: string;
+  cancelledAt?: string | null;
   visit: {
     enteredAt: string;
     exitedAt: string | null;
@@ -132,6 +137,7 @@ export interface SlotAvailabilityItem {
   zoneLabel: string;
   label: string;
   type: SlotType;
+  isActive?: boolean;
   manualStatus: ManualSlotStatus;
   availableForWindow: boolean;
   conflictReason: string | null;

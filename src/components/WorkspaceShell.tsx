@@ -27,7 +27,7 @@ interface WorkspaceShellProps {
   availableCount?: number;
   totalCount?: number;
   onNavigate: (page: AppPage) => void;
-  onOpenAuth: (mode?: 'driver-login' | 'driver-register' | 'attendant') => void;
+  onOpenAuth: (mode?: 'driver-login' | 'driver-register' | 'attendant' | 'admin') => void;
   onSignOut: () => void;
   children: ReactNode;
 }
@@ -224,7 +224,7 @@ export function WorkspaceShell({
                   <button
                     type="button"
                     onClick={() =>
-                      onOpenAuth(user.role === 'attendant' ? 'driver-login' : 'attendant')
+                      onOpenAuth(user.role === 'driver' ? 'attendant' : 'driver-login')
                     }
                     className="flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 transition-colors whitespace-nowrap"
                   >

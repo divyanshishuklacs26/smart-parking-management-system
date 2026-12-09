@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Save, ShieldCheck, LogOut, User } from 'lucide-react';
+import { Save, ShieldCheck, LogOut, User, KeyRound } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import type { UserProfile } from '../types/parking';
 
@@ -7,7 +7,7 @@ interface SettingsPageProps {
   user: UserProfile | null;
   token: string | null;
   onProfileUpdated: (user: UserProfile) => void;
-  onOpenAuth: (mode?: 'driver-login' | 'driver-register' | 'attendant') => void;
+  onOpenAuth: (mode?: 'driver-login' | 'driver-register' | 'attendant' | 'admin') => void;
   onSignOut: () => void;
   onNotify: (type: 'success' | 'error', message: string) => void;
 }
@@ -23,13 +23,21 @@ export function SettingsPage({
   const [name, setName] = useState(user?.name || '');
   const [vehicleNumber, setVehicleNumber] = useState(user?.vehicleNumber || '');
   const [vehicleType, setVehicleType] = useState(user?.vehicleType || 'Sedan');
+  const [studentId, setStudentId] = useState(user?.studentId || '');
+  const [phone, setPhone] = useState(user?.phone || '');
   const [saving, setSaving] = useState(false);
+
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [updatingPassword, setUpdatingPassword] = useState(false);
 
   useEffect(() => {
     if (user) {
       setName(user.name);
       setVehicleNumber(user.vehicleNumber);
       setVehicleType(user.vehicleType || 'Sedan');
+      setStudentId(user.studentId || '');
+      setPhone(user.phone || '');
     }
   }, [user]);
 
@@ -42,7 +50,7 @@ export function SettingsPage({
         '/api/auth/profile',
         {
           method: 'PATCH',
-          body: JSON.stringify({ name, vehicleNumber, vehicleType }),
+          body: JSON.stringify({ name, vehicleNumber, vehicleType, studentId, phone }),
         },
         token
       );
@@ -52,6 +60,29 @@ export function SettingsPage({
       onNotify('error', err instanceof Error ? err.message : 'Unable to save settings.');
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function handleChangePassword(e: React.FormEvent) {
+    e.preventDefault();
+    if (!token) return;
+    setUpdatingPassword(true);
+    try {
+      await apiFetch(
+        '/api/auth/change-password',
+        {
+          method: 'POST',
+          body: JSON.stringify({ currentPassword, newPassword }),
+        },
+        token
+      );
+      setCurrentPassword('');
+      setNewPassword('');
+      onNotify('success', 'Password updated cleanly.');
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Unable to update password.');
+    } finally {
+      setUpdatingPassword(false);
     }
   }
 
@@ -116,6 +147,30 @@ export function SettingsPage({
 
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1">
+              Student / Staff ID
+            </label>
+            <input
+              type="text"
+              value={studentId}
+              onChange={(e) => setStudentId(e.target.value)}
+              placeholder="e.g. CS-2026-041"
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:border-blue-600 focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">Phone Number</label>
+            <input
+              type="tel"
+              value={phone}
+              onChange={(e) => setPhone(e.target.value)}
+              placeholder="+91 98765 43210"
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
               Default Vehicle Plate
             </label>
             <input
@@ -160,24 +215,78 @@ export function SettingsPage({
         </div>
       </form>
 
+      <form
+        onSubmit={handleChangePassword}
+        className="rounded-xl border border-slate-200 bg-white p-6 space-y-4"
+      >
+        <div className="flex items-center gap-2">
+          <KeyRound className="w-4 h-4 text-blue-700" />
+          <h3 className="text-sm font-semibold text-slate-950">Update Account Password</h3>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Current Password
+            </label>
+            <input
+              type="password"
+              value={currentPassword}
+              onChange={(e) => setCurrentPassword(e.target.value)}
+              placeholder="Leave blank if demo account"
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">New Password</label>
+            <input
+              type="password"
+              required
+              minLength={8}
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+              placeholder="Minimum 8 characters"
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
+            />
+          </div>
+        </div>
+        <div className="flex justify-end">
+          <button
+            type="submit"
+            disabled={updatingPassword}
+            className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50"
+          >
+            {updatingPassword ? 'Updating...' : 'Update Password'}
+          </button>
+        </div>
+      </form>
+
       <div className="rounded-xl border border-slate-200 bg-white p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h3 className="text-sm font-semibold text-slate-950">Role &amp; Session Access</h3>
           <p className="text-xs text-slate-500 mt-1">
-            Switch between Driver and Attendant credentials or end your current session.
+            Switch between Driver, Attendant, and Administrator credentials or end your current
+            session.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
           <button
             type="button"
-            onClick={() => onOpenAuth(user.role === 'attendant' ? 'driver-login' : 'attendant')}
+            onClick={() => onOpenAuth(user.role === 'driver' ? 'attendant' : 'driver-login')}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
           >
             <ShieldCheck className="w-3.5 h-3.5 text-blue-700" />
-            <span>
-              {user.role === 'attendant' ? 'Switch to Driver Sign In' : 'Attendant Sign In'}
-            </span>
+            <span>{user.role === 'driver' ? 'Attendant Sign In' : 'Switch to Driver'}</span>
           </button>
+          {user.role !== 'admin' && (
+            <button
+              type="button"
+              onClick={() => onOpenAuth('admin')}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <ShieldCheck className="w-3.5 h-3.5 text-slate-700" />
+              <span>Admin Sign In</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={onSignOut}

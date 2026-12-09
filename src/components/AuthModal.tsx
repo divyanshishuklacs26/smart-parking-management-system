@@ -5,7 +5,7 @@ import type { UserProfile } from '../types/parking';
 
 interface AuthModalProps {
   open: boolean;
-  initialMode?: 'driver-login' | 'driver-register' | 'attendant';
+  initialMode?: 'driver-login' | 'driver-register' | 'attendant' | 'admin';
   onClose: () => void;
   onAuthenticated: (token: string, user: UserProfile) => void;
   onNotify: (type: 'success' | 'error', message: string) => void;
@@ -18,7 +18,9 @@ export function AuthModal({
   onAuthenticated,
   onNotify,
 }: AuthModalProps) {
-  const [mode, setMode] = useState<'driver-login' | 'driver-register' | 'attendant'>(initialMode);
+  const [mode, setMode] = useState<'driver-login' | 'driver-register' | 'attendant' | 'admin'>(
+    initialMode
+  );
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -28,11 +30,17 @@ export function AuthModal({
   const [password, setPassword] = useState('');
   const [vehicleNumber, setVehicleNumber] = useState('');
   const [vehicleType, setVehicleType] = useState('Sedan');
+  const [studentId, setStudentId] = useState('');
+  const [phone, setPhone] = useState('');
 
-  // Attendant status
+  // Attendant & Admin status
   const [attendantStatus, setAttendantStatus] = useState<{
     hasPasscodeEnv: boolean;
     hasClaimedAttendant: boolean;
+  } | null>(null);
+  const [adminStatus, setAdminStatus] = useState<{
+    hasPasscodeEnv: boolean;
+    hasClaimedAdmin: boolean;
   } | null>(null);
   const [passcode, setPasscode] = useState('');
 
@@ -42,12 +50,18 @@ export function AuthModal({
   }, [initialMode, open]);
 
   useEffect(() => {
-    if (!open || mode !== 'attendant') return;
-    apiFetch<{ hasPasscodeEnv: boolean; hasClaimedAttendant: boolean }>(
-      '/api/auth/attendant/status'
-    )
-      .then(setAttendantStatus)
-      .catch(() => setAttendantStatus({ hasPasscodeEnv: false, hasClaimedAttendant: false }));
+    if (!open) return;
+    if (mode === 'attendant') {
+      apiFetch<{ hasPasscodeEnv: boolean; hasClaimedAttendant: boolean }>(
+        '/api/auth/attendant/status'
+      )
+        .then(setAttendantStatus)
+        .catch(() => setAttendantStatus({ hasPasscodeEnv: false, hasClaimedAttendant: false }));
+    } else if (mode === 'admin') {
+      apiFetch<{ hasPasscodeEnv: boolean; hasClaimedAdmin: boolean }>('/api/auth/admin/status')
+        .then(setAdminStatus)
+        .catch(() => setAdminStatus({ hasPasscodeEnv: false, hasClaimedAdmin: false }));
+    }
   }, [open, mode]);
 
   if (!open) return null;
@@ -77,7 +91,7 @@ export function AuthModal({
       const endpoint = mode === 'driver-register' ? '/api/auth/register' : '/api/auth/login';
       const body =
         mode === 'driver-register'
-          ? { name, email, password, vehicleNumber, vehicleType }
+          ? { name, email, password, vehicleNumber, vehicleType, studentId, phone }
           : { email, password };
       const res = await apiFetch<{ token: string; user: UserProfile }>(endpoint, {
         method: 'POST',
@@ -121,6 +135,33 @@ export function AuthModal({
     }
   }
 
+  async function handleAdminSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setLoading(true);
+    setError(null);
+    try {
+      const isClaim = adminStatus && !adminStatus.hasPasscodeEnv && !adminStatus.hasClaimedAdmin;
+      const endpoint = isClaim ? '/api/auth/admin/claim' : '/api/auth/admin/login';
+      const payload = adminStatus?.hasPasscodeEnv
+        ? { passcode }
+        : isClaim
+        ? { name, email, password }
+        : { email, password };
+
+      const res = await apiFetch<{ token: string; user: UserProfile }>(endpoint, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      onAuthenticated(res.token, res.user);
+      onNotify('success', `Administrator access unlocked for ${res.user.name}.`);
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Administrator sign-in failed.');
+    } finally {
+      setLoading(false);
+    }
+  }
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4"
@@ -144,20 +185,20 @@ export function AuthModal({
         </div>
 
         <div className="p-6">
-          <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-lg mb-5">
+          <div className="grid grid-cols-4 gap-1 p-1 bg-slate-100 rounded-lg mb-5">
             <button
               type="button"
               onClick={() => {
                 setMode('driver-login');
                 setError(null);
               }}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              className={`px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
                 mode === 'driver-login'
                   ? 'bg-white text-slate-900 shadow-sm'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Driver Sign In
+              Sign In
             </button>
             <button
               type="button"
@@ -165,13 +206,13 @@ export function AuthModal({
                 setMode('driver-register');
                 setError(null);
               }}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              className={`px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
                 mode === 'driver-register'
                   ? 'bg-white text-slate-900 shadow-sm'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              New Driver
+              Register
             </button>
             <button
               type="button"
@@ -179,13 +220,27 @@ export function AuthModal({
                 setMode('attendant');
                 setError(null);
               }}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              className={`px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
                 mode === 'attendant'
                   ? 'bg-white text-slate-900 shadow-sm'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               Attendant
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMode('admin');
+                setError(null);
+              }}
+              className={`px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                mode === 'admin'
+                  ? 'bg-white text-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Admin
             </button>
           </div>
 
@@ -195,7 +250,7 @@ export function AuthModal({
             </div>
           )}
 
-          {mode !== 'attendant' ? (
+          {mode === 'driver-login' || mode === 'driver-register' ? (
             <>
               <form onSubmit={handleDriverSubmit} className="space-y-3.5">
                 {mode === 'driver-register' && (
@@ -244,36 +299,65 @@ export function AuthModal({
                 </div>
 
                 {mode === 'driver-register' && (
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">
-                        Vehicle Plate (Optional)
-                      </label>
-                      <input
-                        type="text"
-                        value={vehicleNumber}
-                        onChange={(e) => setVehicleNumber(e.target.value.toUpperCase())}
-                        placeholder="KA-05-MJ-4821"
-                        className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:border-blue-600 focus:outline-none"
-                      />
+                  <>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-medium text-slate-700 mb-1">
+                          Student / Staff ID
+                        </label>
+                        <input
+                          type="text"
+                          value={studentId}
+                          onChange={(e) => setStudentId(e.target.value)}
+                          placeholder="CS-2026-041"
+                          className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:border-blue-600 focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-slate-700 mb-1">
+                          Phone (Optional)
+                        </label>
+                        <input
+                          type="tel"
+                          value={phone}
+                          onChange={(e) => setPhone(e.target.value)}
+                          placeholder="+91 98765 43210"
+                          className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
+                        />
+                      </div>
                     </div>
-                    <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">
-                        Vehicle Type
-                      </label>
-                      <select
-                        value={vehicleType}
-                        onChange={(e) => setVehicleType(e.target.value)}
-                        className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white focus:border-blue-600 focus:outline-none"
-                      >
-                        <option value="Sedan">Sedan</option>
-                        <option value="SUV">SUV</option>
-                        <option value="EV">EV</option>
-                        <option value="Compact">Compact</option>
-                        <option value="Motorcycle">Motorcycle</option>
-                      </select>
+
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-medium text-slate-700 mb-1">
+                          Vehicle Plate (Optional)
+                        </label>
+                        <input
+                          type="text"
+                          value={vehicleNumber}
+                          onChange={(e) => setVehicleNumber(e.target.value.toUpperCase())}
+                          placeholder="KA-05-MJ-4821"
+                          className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:border-blue-600 focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-slate-700 mb-1">
+                          Vehicle Type
+                        </label>
+                        <select
+                          value={vehicleType}
+                          onChange={(e) => setVehicleType(e.target.value)}
+                          className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white focus:border-blue-600 focus:outline-none"
+                        >
+                          <option value="Sedan">Sedan</option>
+                          <option value="SUV">SUV</option>
+                          <option value="EV">EV</option>
+                          <option value="Compact">Compact</option>
+                          <option value="Motorcycle">Motorcycle</option>
+                        </select>
+                      </div>
                     </div>
-                  </div>
+                  </>
                 )}
 
                 <button
@@ -285,7 +369,7 @@ export function AuthModal({
                     ? 'Please wait...'
                     : mode === 'driver-register'
                     ? 'Create Driver Account'
-                    : 'Sign In as Driver'}
+                    : 'Sign In'}
                 </button>
               </form>
 
@@ -304,7 +388,7 @@ export function AuthModal({
                 </p>
               </div>
             </>
-          ) : (
+          ) : mode === 'attendant' ? (
             <form onSubmit={handleAttendantSubmit} className="space-y-3.5">
               <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600 flex items-start gap-2.5">
                 <ShieldCheck className="w-4 h-4 text-blue-700 shrink-0 mt-0.5" />
@@ -390,6 +474,92 @@ export function AuthModal({
                     !attendantStatus.hasClaimedAttendant
                   ? 'Claim Attendant Account & Enter'
                   : 'Unlock Attendant Console'}
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={handleAdminSubmit} className="space-y-3.5">
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600 flex items-start gap-2.5">
+                <ShieldCheck className="w-4 h-4 text-blue-700 shrink-0 mt-0.5" />
+                <div>
+                  {adminStatus?.hasPasscodeEnv
+                    ? 'Enter the configured campus administrator passcode to manage zones, slots, and user roles.'
+                    : adminStatus?.hasClaimedAdmin
+                    ? 'Sign in with your administrator email and password.'
+                    : 'First-time setup: create the primary campus parking administrator account.'}
+                </div>
+              </div>
+
+              {adminStatus?.hasPasscodeEnv ? (
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Administrator Passcode
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    value={passcode}
+                    onChange={(e) => setPasscode(e.target.value)}
+                    placeholder="Enter administrator passcode"
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
+                  />
+                </div>
+              ) : (
+                <>
+                  {!adminStatus?.hasClaimedAdmin && (
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Administrator Name
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={name}
+                        onChange={(e) => setName(e.target.value)}
+                        placeholder="e.g. Campus Parking Admin"
+                        className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
+                      />
+                    </div>
+                  )}
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Administrator Email
+                    </label>
+                    <input
+                      type="email"
+                      required
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      placeholder="admin@campus.edu"
+                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Password
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      minLength={8}
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="Minimum 8 characters"
+                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
+                    />
+                  </div>
+                </>
+              )}
+
+              <button
+                type="submit"
+                disabled={loading || !adminStatus}
+                className="w-full rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-60 transition-colors"
+              >
+                {loading
+                  ? 'Verifying...'
+                  : adminStatus && !adminStatus.hasPasscodeEnv && !adminStatus.hasClaimedAdmin
+                  ? 'Claim Admin Account & Enter'
+                  : 'Sign In as Administrator'}
               </button>
             </form>
           )}

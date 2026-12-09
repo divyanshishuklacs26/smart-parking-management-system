@@ -31,7 +31,7 @@ export default function App() {
 
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authModalMode, setAuthModalMode] = useState<
-    'driver-login' | 'driver-register' | 'attendant'
+    'driver-login' | 'driver-register' | 'attendant' | 'admin'
   >('driver-login');
 
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
@@ -85,6 +85,26 @@ export default function App() {
     refreshAllData();
   }, [refreshAllData]);
 
+  useEffect(() => {
+    if (typeof EventSource === 'undefined') return;
+    const source = new EventSource('/api/events');
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const handleParkingUpdated = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        refreshAllData();
+      }, 250);
+    };
+
+    source.addEventListener('parking_updated', handleParkingUpdated);
+    return () => {
+      if (timer) clearTimeout(timer);
+      source.removeEventListener('parking_updated', handleParkingUpdated);
+      source.close();
+    };
+  }, [refreshAllData]);
+
   function handleNavigate(nextPage: AppPage, zoneId?: string, slotId?: string) {
     setPreselectedZoneId(zoneId);
     setPreselectedSlotId(slotId);
@@ -92,7 +112,9 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
-  function handleOpenAuth(mode: 'driver-login' | 'driver-register' | 'attendant' = 'driver-login') {
+  function handleOpenAuth(
+    mode: 'driver-login' | 'driver-register' | 'attendant' | 'admin' = 'driver-login'
+  ) {
     setAuthModalMode(mode);
     setAuthModalOpen(true);
   }
@@ -240,6 +262,7 @@ export default function App() {
               token={token}
               overview={overview}
               onAuthenticated={handleAuthenticated}
+              onOpenAuth={handleOpenAuth}
               onMutated={refreshAllData}
               onNotify={notify}
             />

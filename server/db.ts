@@ -15,10 +15,13 @@ import type {
   SlotAvailabilityItem,
   SlotOverview,
   SlotType,
+  UserRole,
   Zone,
 } from '../src/types/parking.ts';
 
-const DB_PATH = path.resolve(process.cwd(), 'campuspark.db');
+const DB_PATH = process.env.CAMPUSPARK_DB_PATH?.trim()
+  ? path.resolve(process.env.CAMPUSPARK_DB_PATH.trim())
+  : path.resolve(process.cwd(), 'campuspark.db');
 export const db = new Database(DB_PATH);
 
 db.pragma('journal_mode = WAL');
@@ -30,7 +33,8 @@ export function initDatabase() {
       id TEXT PRIMARY KEY,
       label TEXT NOT NULL,
       description TEXT NOT NULL DEFAULT '',
-      distance_label TEXT NOT NULL DEFAULT ''
+      distance_label TEXT NOT NULL DEFAULT '',
+      total_slots INTEGER NOT NULL DEFAULT 0
     );
 
     CREATE TABLE IF NOT EXISTS slots (
@@ -38,6 +42,7 @@ export function initDatabase() {
       zone_id TEXT NOT NULL,
       label TEXT NOT NULL,
       type TEXT NOT NULL CHECK(type IN ('standard', 'ev', 'accessible', 'compact')),
+      is_active INTEGER NOT NULL DEFAULT 1,
       manual_status TEXT NOT NULL DEFAULT 'auto' CHECK(manual_status IN ('auto', 'occupied_manual', 'maintenance')),
       FOREIGN KEY (zone_id) REFERENCES zones(id) ON DELETE CASCADE
     );
@@ -47,9 +52,11 @@ export function initDatabase() {
       name TEXT NOT NULL,
       email TEXT NOT NULL UNIQUE,
       password_hash TEXT,
-      role TEXT NOT NULL CHECK(role IN ('driver', 'attendant')),
+      role TEXT NOT NULL CHECK(role IN ('driver', 'attendant', 'admin')),
       vehicle_number TEXT NOT NULL DEFAULT '',
       vehicle_type TEXT NOT NULL DEFAULT 'Sedan',
+      student_id TEXT NOT NULL DEFAULT '',
+      phone TEXT NOT NULL DEFAULT '',
       is_sample INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL
     );
@@ -67,6 +74,7 @@ export function initDatabase() {
       notes TEXT NOT NULL DEFAULT '',
       qr_token TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL,
+      cancelled_at TEXT,
       FOREIGN KEY (slot_id) REFERENCES slots(id) ON DELETE CASCADE,
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
@@ -97,14 +105,136 @@ export function initDatabase() {
       read_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS notifications (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      message TEXT NOT NULL,
+      is_read INTEGER NOT NULL DEFAULT 0,
+      entity_id TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
     CREATE INDEX IF NOT EXISTS idx_reservations_slot_time
       ON reservations(slot_id, status, start_at, end_at);
     CREATE INDEX IF NOT EXISTS idx_reservations_user
       ON reservations(user_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_notifications_user
+      ON notifications(user_id, is_read, created_at);
   `);
 
+  migrateExistingSchemaIfNeeded();
   ensureQrTokenColumnAndBackfill();
   seedSampleDataIfEmpty();
+  syncZoneTotalSlots();
+}
+
+function migrateExistingSchemaIfNeeded() {
+  const zoneCols = db.prepare('PRAGMA table_info(zones)').all() as Array<{ name: string }>;
+  if (!zoneCols.some((c) => c.name === 'total_slots')) {
+    db.exec(`ALTER TABLE zones ADD COLUMN total_slots INTEGER NOT NULL DEFAULT 0`);
+  }
+
+  const slotCols = db.prepare('PRAGMA table_info(slots)').all() as Array<{ name: string }>;
+  if (!slotCols.some((c) => c.name === 'is_active')) {
+    db.exec(`ALTER TABLE slots ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1`);
+  }
+
+  const resCols = db.prepare('PRAGMA table_info(reservations)').all() as Array<{ name: string }>;
+  if (!resCols.some((c) => c.name === 'cancelled_at')) {
+    db.exec(`ALTER TABLE reservations ADD COLUMN cancelled_at TEXT`);
+  }
+
+  const userTableRow = db
+    .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'`)
+    .get() as { sql?: string } | undefined;
+  const needsUserRoleUpgrade = Boolean(userTableRow?.sql && !userTableRow.sql.includes("'admin'"));
+  const userCols = db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>;
+  const missingStudentId = !userCols.some((c) => c.name === 'student_id');
+  const missingPhone = !userCols.some((c) => c.name === 'phone');
+
+  if (needsUserRoleUpgrade) {
+    db.pragma('foreign_keys = OFF');
+    const migrateTx = db.transaction(() => {
+      db.exec(`
+        CREATE TABLE users_new (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          email TEXT NOT NULL UNIQUE,
+          password_hash TEXT,
+          role TEXT NOT NULL CHECK(role IN ('driver', 'attendant', 'admin')),
+          vehicle_number TEXT NOT NULL DEFAULT '',
+          vehicle_type TEXT NOT NULL DEFAULT 'Sedan',
+          student_id TEXT NOT NULL DEFAULT '',
+          phone TEXT NOT NULL DEFAULT '',
+          is_sample INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL
+        );
+        INSERT INTO users_new (id, name, email, password_hash, role, vehicle_number, vehicle_type, student_id, phone, is_sample, created_at)
+        SELECT id, name, email, password_hash, role, vehicle_number, vehicle_type,
+               ${missingStudentId ? "''" : 'student_id'},
+               ${missingPhone ? "''" : 'phone'},
+               is_sample, created_at
+        FROM users;
+        DROP TABLE users;
+        ALTER TABLE users_new RENAME TO users;
+      `);
+    });
+    migrateTx();
+    db.pragma('foreign_keys = ON');
+  } else {
+    if (missingStudentId) {
+      db.exec(`ALTER TABLE users ADD COLUMN student_id TEXT NOT NULL DEFAULT ''`);
+    }
+    if (missingPhone) {
+      db.exec(`ALTER TABLE users ADD COLUMN phone TEXT NOT NULL DEFAULT ''`);
+    }
+  }
+}
+
+export function syncZoneTotalSlots(zoneId?: string) {
+  if (zoneId) {
+    db.prepare(
+      `UPDATE zones SET total_slots = (SELECT COUNT(*) FROM slots WHERE zone_id = ? AND is_active = 1) WHERE id = ?`
+    ).run(zoneId, zoneId);
+    return;
+  }
+  db.exec(
+    `UPDATE zones SET total_slots = (SELECT COUNT(*) FROM slots s WHERE s.zone_id = zones.id AND s.is_active = 1)`
+  );
+}
+
+export function isVehicleCompatibleWithSlot(slotType: SlotType, vehicleType: string): {
+  compatible: boolean;
+  reason: string | null;
+} {
+  const vt = vehicleType.trim().toLowerCase();
+  if (slotType === 'ev' && vt !== 'ev') {
+    return {
+      compatible: false,
+      reason: 'EV charging bay is reserved for electric vehicles (EV)',
+    };
+  }
+  if (slotType === 'compact' && vt === 'suv') {
+    return {
+      compatible: false,
+      reason: 'Compact bay does not accommodate full-size SUVs',
+    };
+  }
+  return { compatible: true, reason: null };
+}
+
+export function createNotification(
+  userId: string,
+  title: string,
+  message: string,
+  entityId = ''
+) {
+  db.prepare(
+    `INSERT INTO notifications (user_id, title, message, is_read, entity_id, created_at)
+     VALUES (?, ?, ?, 0, ?, ?)`
+  ).run(userId, title, message, entityId, new Date().toISOString());
 }
 
 export function makeQrToken(reservationId: string): string {
@@ -146,29 +276,32 @@ function seedSampleDataIfEmpty() {
 
   const insertSeed = db.transaction(() => {
     const insertZone = db.prepare(
-      'INSERT INTO zones (id, label, description, distance_label) VALUES (?, ?, ?, ?)'
+      'INSERT INTO zones (id, label, description, distance_label, total_slots) VALUES (?, ?, ?, ?, ?)'
     );
     insertZone.run(
       'zone-a',
       'Zone A — Science & Engineering',
       'Main paved lot next to Engineering Quad, Physics Wing, and Computer Labs.',
-      '2 min walk to Science Hall'
+      '2 min walk to Science Hall',
+      10
     );
     insertZone.run(
       'zone-b',
       'Zone B — Central Library',
       'Central shaded bays near the University Library and Administration Building.',
-      '1 min walk to Central Library'
+      '1 min walk to Central Library',
+      10
     );
     insertZone.run(
       'zone-c',
       'Zone C — Visitor & EV Hub',
       'North Gate solar canopy bays with Level-2 EV charging and visitor access.',
-      '4 min walk to Student Union'
+      '4 min walk to Student Union',
+      10
     );
 
     const insertSlot = db.prepare(
-      'INSERT INTO slots (id, zone_id, label, type, manual_status) VALUES (?, ?, ?, ?, ?)'
+      'INSERT INTO slots (id, zone_id, label, type, is_active, manual_status) VALUES (?, ?, ?, ?, 1, ?)'
     );
     const zoneASlots: Array<[string, SlotType]> = [
       ['A-01', 'accessible'],
@@ -195,6 +328,8 @@ function seedSampleDataIfEmpty() {
       ['B-06', 'standard'],
       ['B-07', 'compact'],
       ['B-08', 'compact'],
+      ['B-09', 'ev'],
+      ['B-10', 'standard'],
     ];
     for (const [label, type] of zoneBSlots) {
       insertSlot.run(label, 'zone-b', label, type, 'auto');
@@ -207,6 +342,10 @@ function seedSampleDataIfEmpty() {
       ['C-04', 'standard'],
       ['C-05', 'standard'],
       ['C-06', 'compact'],
+      ['C-07', 'compact'],
+      ['C-08', 'accessible'],
+      ['C-09', 'standard'],
+      ['C-10', 'standard'],
     ];
     for (const [label, type] of zoneCSlots) {
       insertSlot.run(label, 'zone-c', label, type, 'auto');
@@ -312,7 +451,7 @@ function seedSampleDataIfEmpty() {
 
     insertRes.run(
       'RES-2026-1004',
-      'C-01',
+      'C-04',
       'usr-sample-3',
       'Marcus Vance',
       'KA-04-CD-7740',
@@ -370,7 +509,7 @@ function seedSampleDataIfEmpty() {
 
     insertRes.run(
       'RES-2026-1008',
-      'C-02',
+      'C-05',
       'usr-sample-4',
       'Priya Nair',
       'KA-02-EF-1185',
@@ -549,7 +688,7 @@ export function getParkingOverview(includeDriverDetails: boolean): OverviewRespo
 
   const slots = db
     .prepare(
-      `SELECT s.id, s.zone_id, z.label AS zone_label, s.label, s.type, s.manual_status
+      `SELECT s.id, s.zone_id, z.label AS zone_label, s.label, s.type, s.is_active, s.manual_status
        FROM slots s
        JOIN zones z ON z.id = s.zone_id
        ORDER BY s.zone_id ASC, s.label ASC`
@@ -560,6 +699,7 @@ export function getParkingOverview(includeDriverDetails: boolean): OverviewRespo
       zone_label: string;
       label: string;
       type: SlotType;
+      is_active: number;
       manual_status: ManualSlotStatus;
     }>;
 
@@ -596,7 +736,7 @@ export function getParkingOverview(includeDriverDetails: boolean): OverviewRespo
       }) ?? null;
 
     let currentStatus: DerivedSlotStatus = 'available';
-    if (slot.manual_status === 'maintenance') {
+    if (slot.is_active === 0 || slot.manual_status === 'maintenance') {
       currentStatus = 'maintenance';
     } else if (slot.manual_status === 'occupied_manual' || checkedInBooking) {
       currentStatus = 'occupied';
@@ -612,6 +752,7 @@ export function getParkingOverview(includeDriverDetails: boolean): OverviewRespo
       zoneLabel: slot.zone_label,
       label: slot.label,
       type: slot.type,
+      isActive: Boolean(slot.is_active),
       manualStatus: slot.manual_status,
       currentStatus,
       activeReservation: focusRes
@@ -727,7 +868,8 @@ export function getParkingOverview(includeDriverDetails: boolean): OverviewRespo
 export function getWindowAvailability(
   startAt: string,
   endAt: string,
-  zoneId?: string
+  zoneId?: string,
+  vehicleType?: string
 ): SlotAvailabilityItem[] {
   expireStaleReservations();
 
@@ -735,7 +877,7 @@ export function getWindowAvailability(
     zoneId
       ? db
           .prepare(
-            `SELECT s.id, s.zone_id, z.label AS zone_label, s.label, s.type, s.manual_status
+            `SELECT s.id, s.zone_id, z.label AS zone_label, s.label, s.type, s.is_active, s.manual_status
              FROM slots s JOIN zones z ON z.id = s.zone_id
              WHERE s.zone_id = ?
              ORDER BY s.label ASC`
@@ -743,7 +885,7 @@ export function getWindowAvailability(
           .all(zoneId)
       : db
           .prepare(
-            `SELECT s.id, s.zone_id, z.label AS zone_label, s.label, s.type, s.manual_status
+            `SELECT s.id, s.zone_id, z.label AS zone_label, s.label, s.type, s.is_active, s.manual_status
              FROM slots s JOIN zones z ON z.id = s.zone_id
              ORDER BY s.zone_id ASC, s.label ASC`
           )
@@ -754,6 +896,7 @@ export function getWindowAvailability(
     zone_label: string;
     label: string;
     type: SlotType;
+    is_active: number;
     manual_status: ManualSlotStatus;
   }>;
 
@@ -767,6 +910,19 @@ export function getWindowAvailability(
   );
 
   return slots.map((slot) => {
+    if (slot.is_active === 0) {
+      return {
+        id: slot.id,
+        zoneId: slot.zone_id,
+        zoneLabel: slot.zone_label,
+        label: slot.label,
+        type: slot.type,
+        isActive: false,
+        manualStatus: slot.manual_status,
+        availableForWindow: false,
+        conflictReason: 'Slot deactivated by administrator',
+      };
+    }
     if (slot.manual_status === 'maintenance') {
       return {
         id: slot.id,
@@ -774,9 +930,10 @@ export function getWindowAvailability(
         zoneLabel: slot.zone_label,
         label: slot.label,
         type: slot.type,
+        isActive: true,
         manualStatus: slot.manual_status,
         availableForWindow: false,
-        conflictReason: 'Marked under maintenance by parking attendant',
+        conflictReason: 'Marked under maintenance by parking operations',
       };
     }
     if (slot.manual_status === 'occupied_manual') {
@@ -786,10 +943,28 @@ export function getWindowAvailability(
         zoneLabel: slot.zone_label,
         label: slot.label,
         type: slot.type,
+        isActive: true,
         manualStatus: slot.manual_status,
         availableForWindow: false,
         conflictReason: 'Marked occupied at gate by attendant',
       };
+    }
+
+    if (vehicleType) {
+      const compat = isVehicleCompatibleWithSlot(slot.type, vehicleType);
+      if (!compat.compatible) {
+        return {
+          id: slot.id,
+          zoneId: slot.zone_id,
+          zoneLabel: slot.zone_label,
+          label: slot.label,
+          type: slot.type,
+          isActive: true,
+          manualStatus: slot.manual_status,
+          availableForWindow: false,
+          conflictReason: compat.reason,
+        };
+      }
     }
 
     const conflict = conflictStmt.get(slot.id, endAt, startAt) as
@@ -803,6 +978,7 @@ export function getWindowAvailability(
         zoneLabel: slot.zone_label,
         label: slot.label,
         type: slot.type,
+        isActive: true,
         manualStatus: slot.manual_status,
         availableForWindow: false,
         conflictReason: `Booked (${conflict.id}) during overlapping window`,
@@ -815,6 +991,7 @@ export function getWindowAvailability(
       zoneLabel: slot.zone_label,
       label: slot.label,
       type: slot.type,
+      isActive: true,
       manualStatus: slot.manual_status,
       availableForWindow: true,
       conflictReason: null,
@@ -840,6 +1017,7 @@ export function mapReservationRows(
     notes: string;
     qr_token: string;
     created_at: string;
+    cancelled_at?: string | null;
     entered_at: string | null;
     exited_at: string | null;
     checked_in_by: string | null;
@@ -863,6 +1041,7 @@ export function mapReservationRows(
     notes: r.notes,
     qrToken: r.qr_token,
     createdAt: r.created_at,
+    cancelledAt: r.cancelled_at ?? null,
     visit: r.entered_at
       ? {
           enteredAt: r.entered_at,
@@ -876,13 +1055,20 @@ export function mapReservationRows(
 
 export function getAllZones(): Zone[] {
   const rows = db
-    .prepare('SELECT id, label, description, distance_label FROM zones ORDER BY id ASC')
-    .all() as Array<{ id: string; label: string; description: string; distance_label: string }>;
+    .prepare('SELECT id, label, description, distance_label, total_slots FROM zones ORDER BY id ASC')
+    .all() as Array<{
+      id: string;
+      label: string;
+      description: string;
+      distance_label: string;
+      total_slots: number;
+    }>;
   return rows.map((r) => ({
     id: r.id,
     label: r.label,
     description: r.description,
     distanceLabel: r.distance_label,
+    totalSlots: r.total_slots,
   }));
 }
 
@@ -1654,7 +1840,7 @@ export function buildAnalyticsCsvReport(analytics: AnalyticsResponse): string {
 
 export function getNotificationsForUser(
   userId: string | null,
-  role: 'driver' | 'attendant' | null
+  role: UserRole | null
 ): NotificationItem[] {
   expireStaleReservations();
 
@@ -1671,6 +1857,35 @@ export function getNotificationsForUser(
   const items: NotificationItem[] = [];
 
   if (userId) {
+    const persistedNotifs = db
+      .prepare(
+        `SELECT id, title, message, is_read, entity_id, created_at
+         FROM notifications
+         WHERE user_id = ?
+         ORDER BY id DESC
+         LIMIT 15`
+      )
+      .all(userId) as Array<{
+        id: number;
+        title: string;
+        message: string;
+        is_read: number;
+        entity_id: string;
+        created_at: string;
+      }>;
+
+    for (const n of persistedNotifs) {
+      items.push({
+        id: `notif-${n.id}`,
+        category: 'reminder',
+        title: n.title,
+        message: n.message,
+        createdAt: n.created_at,
+        unread: n.is_read === 0 && Date.parse(n.created_at) > readAtMs,
+        entityId: n.entity_id,
+      });
+    }
+
     const myUpcoming = db
       .prepare(
         `SELECT r.id, r.slot_id, z.label AS zone_label, r.start_at, r.status, r.created_at
@@ -1728,7 +1943,7 @@ export function getNotificationsForUser(
       created_at: string;
     }>;
 
-  const isAttendant = role === 'attendant';
+  const isPrivileged = role === 'attendant' || role === 'admin';
   for (const log of activityRows) {
     const actionTitles: Record<string, string> = {
       reserve: 'Slot Reserved',
@@ -1740,13 +1955,17 @@ export function getNotificationsForUser(
       slot_create: 'New Parking Slot Added',
       slot_update: 'Slot Status Updated',
       slot_delete: 'Parking Slot Removed',
+      zone_create: 'Parking Zone Created',
+      zone_update: 'Parking Zone Updated',
+      role_update: 'Account Role Updated',
       attendant_claim: 'Attendant Credentials Initialized',
+      admin_claim: 'Admin Credentials Initialized',
     };
     items.push({
       id: `act-${log.id}`,
       category: 'activity',
       title: actionTitles[log.action] || 'Campus Lot Update',
-      message: isAttendant
+      message: isPrivileged
         ? `${log.summary} (${log.actor_name})`
         : log.summary,
       createdAt: log.created_at,
@@ -1760,6 +1979,7 @@ export function getNotificationsForUser(
 
 export function markNotificationsRead(userId: string): string {
   const nowIso = new Date().toISOString();
+  db.prepare(`UPDATE notifications SET is_read = 1 WHERE user_id = ?`).run(userId);
   db.prepare(
     `INSERT INTO notification_reads (user_id, read_at) VALUES (?, ?)
      ON CONFLICT(user_id) DO UPDATE SET read_at = excluded.read_at`
@@ -1785,6 +2005,7 @@ const SHARED_RESERVATION_SELECT_SQL = `
     r.notes,
     r.qr_token,
     r.created_at,
+    r.cancelled_at,
     v.entered_at,
     v.exited_at,
     v.checked_in_by,
@@ -1844,5 +2065,116 @@ export function getEntranceProximityMap(): Map<
 
   return map;
 }
+
+export function listAllUsers() {
+  const rows = db
+    .prepare(
+      `SELECT id, name, email, role, vehicle_number, vehicle_type, student_id, phone, is_sample, created_at
+       FROM users
+       ORDER BY created_at DESC`
+    )
+    .all() as Array<{
+      id: string;
+      name: string;
+      email: string;
+      role: UserRole;
+      vehicle_number: string;
+      vehicle_type: string;
+      student_id: string;
+      phone: string;
+      is_sample: number;
+      created_at: string;
+    }>;
+
+  return rows.map((u) => ({
+    id: u.id,
+    name: u.name,
+    email: u.email,
+    role: u.role,
+    vehicleNumber: u.vehicle_number,
+    vehicleType: u.vehicle_type,
+    studentId: u.student_id,
+    phone: u.phone,
+    isSample: Boolean(u.is_sample),
+    createdAt: u.created_at,
+  }));
+}
+
+export function updateUserRole(targetUserId: string, nextRole: UserRole) {
+  const result = db.prepare(`UPDATE users SET role = ? WHERE id = ?`).run(nextRole, targetUserId);
+  return result.changes > 0;
+}
+
+export function listAllVisits() {
+  return db
+    .prepare(
+      `SELECT
+         v.id AS visit_id,
+         v.reservation_id,
+         v.entered_at,
+         v.exited_at,
+         v.checked_in_by,
+         v.checked_out_by,
+         r.slot_id,
+         s.label AS slot_label,
+         z.label AS zone_label,
+         r.driver_name,
+         r.vehicle_number,
+         r.vehicle_type,
+         r.status AS reservation_status
+       FROM visits v
+       JOIN reservations r ON r.id = v.reservation_id
+       JOIN slots s ON s.id = r.slot_id
+       JOIN zones z ON z.id = s.zone_id
+       ORDER BY v.id DESC
+       LIMIT 100`
+    )
+    .all() as Array<{
+      visit_id: number;
+      reservation_id: string;
+      entered_at: string;
+      exited_at: string | null;
+      checked_in_by: string | null;
+      checked_out_by: string | null;
+      slot_id: string;
+      slot_label: string;
+      zone_label: string;
+      driver_name: string;
+      vehicle_number: string;
+      vehicle_type: string;
+      reservation_status: ReservationStatus;
+    }>;
+}
+
+export function createZone(id: string, label: string, description: string, distanceLabel: string): Zone {
+  db.prepare(
+    `INSERT INTO zones (id, label, description, distance_label, total_slots) VALUES (?, ?, ?, ?, 0)`
+  ).run(id, label, description, distanceLabel);
+  return { id, label, description, distanceLabel, totalSlots: 0 };
+}
+
+export function updateZone(id: string, label: string, description: string, distanceLabel: string): Zone | null {
+  const res = db
+    .prepare(`UPDATE zones SET label = ?, description = ?, distance_label = ? WHERE id = ?`)
+    .run(label, description, distanceLabel, id);
+  if (res.changes === 0) return null;
+  const row = db
+    .prepare(`SELECT id, label, description, distance_label, total_slots FROM zones WHERE id = ?`)
+    .get(id) as {
+      id: string;
+      label: string;
+      description: string;
+      distance_label: string;
+      total_slots: number;
+    };
+  return {
+    id: row.id,
+    label: row.label,
+    description: row.description,
+    distanceLabel: row.distance_label,
+    totalSlots: row.total_slots,
+  };
+}
+
 
 

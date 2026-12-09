@@ -115,14 +115,16 @@ export function requireAuth(req: AuthenticatedRequest, res: Response, next: Next
   next();
 }
 
-export function requireRole(role: UserRole) {
+export function requireRole(...roles: UserRole[]) {
   return (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     if (!req.authUser) {
       res.status(401).json({ error: 'Authentication required.' });
       return;
     }
-    if (req.authUser.role !== role) {
-      res.status(403).json({ error: `Access restricted to ${role} accounts.` });
+    if (!roles.includes(req.authUser.role)) {
+      res.status(403).json({
+        error: `Access restricted to ${roles.join(' or ')} accounts.`,
+      });
       return;
     }
     next();

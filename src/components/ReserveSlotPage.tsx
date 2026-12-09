@@ -108,7 +108,7 @@ export function ReserveSlotPage({
     apiFetch<{ slots: SlotAvailabilityItem[] }>(
       `/api/slots/availability?startAt=${encodeURIComponent(startIso)}&endAt=${encodeURIComponent(
         endIso
-      )}&zoneId=${encodeURIComponent(zoneId)}`
+      )}&zoneId=${encodeURIComponent(zoneId)}&vehicleType=${encodeURIComponent(vehicleType)}`
     )
       .then((res) => {
         if (cancelled) return;
@@ -131,7 +131,7 @@ export function ReserveSlotPage({
     return () => {
       cancelled = true;
     };
-  }, [zoneId, startIso, endIso, timeRangeValid]);
+  }, [zoneId, startIso, endIso, timeRangeValid, vehicleType]);
 
   async function handleAskAi() {
     if (!startIso || !endIso || !timeRangeValid) {
